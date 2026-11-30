@@ -9,7 +9,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Contracts
 {
     /// <summary>
     /// Represents an abstract media encoder and RTMP/FLV/MP4 stream transport.
-    /// Decouples capture pipelines from specific encoder implementations (e.g. out-of-process ffmpeg.exe vs. in-process NuGet bindings).
+    /// Decouples capture pipelines from specific encoder implementations (e.g. native NuGet bindings vs. process-based adapters).
     /// </summary>
     public interface IMediaStreamEncoder : IDisposable
     {

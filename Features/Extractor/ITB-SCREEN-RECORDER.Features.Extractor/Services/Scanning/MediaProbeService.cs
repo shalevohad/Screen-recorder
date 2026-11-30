@@ -2,7 +2,6 @@
 // File: Features/Extractor/Services/Scanning/MediaProbeService.cs
 // ==========================================
 using System;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -36,27 +35,6 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             _extractorOptions = extractorOptions.Value;
             _logger = logger;
             _memoryCache = memoryCache;
-        }
-
-        public string ResolveFfprobeBinary()
-        {
-            string binaryName = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-            var baseDir = AppContext.BaseDirectory;
-            string[] directCandidates = {
-                Path.Combine(baseDir, "Features", "Extractor", binaryName),
-                Path.Combine(baseDir, "Features", "ExtractorAdvanced", binaryName),
-                Path.Combine(baseDir, "Features", "Extractor", "Bin", binaryName),
-                Path.Combine(baseDir, "Features", "Extractor", "Tools", "Win", binaryName),
-                Path.Combine(baseDir, binaryName)
-            };
-
-            foreach (var path in directCandidates)
-            {
-                var full = Path.GetFullPath(path);
-                if (File.Exists(full)) return full;
-            }
-
-            return binaryName;
         }
 
         public async Task<ProbedStationMetadata> GetOrProbeStationMetadataAsync(

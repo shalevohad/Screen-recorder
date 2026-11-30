@@ -7,8 +7,10 @@ using System.Net;
 using System.Net.Sockets;
 using System.IO;
 using System.Threading;
+using FFmpeg.AutoGen;
 using ITB_SCREEN_RECORDER.Core.Common;
 using ITB_SCREEN_RECORDER.Core.Configuration;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 
 namespace ITB_SCREEN_RECORDER.Core.Diagnostics
 {
@@ -85,14 +87,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                 if (_cachedProbeReport != null)
                     return _cachedProbeReport;
 
-                if (string.IsNullOrWhiteSpace(ffmpegPath) || !File.Exists(ffmpegPath))
-                {
-                    if (AppConfig.TryGetResolvedFFmpegPath(out var autoResolved, ffmpegPath))
-                    {
-                        ffmpegPath = autoResolved;
-                    }
-                }
-
                 var report = new EncoderProbeReport();
                 var nvencStep = new EncoderProbeStep { Tier = "Tier 1", Name = "NVIDIA NVENC", Codec = "h264_nvenc" };
                 var amfStep = new EncoderProbeStep { Tier = "Tier 2", Name = "AMD AMF", Codec = "h264_amf" };
@@ -106,20 +100,25 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
 
                 if (string.IsNullOrWhiteSpace(ffmpegPath) || !File.Exists(ffmpegPath))
                 {
-                    nvencStep.Status = "failed";
-                    nvencStep.FailureReason = "FFmpeg binary missing";
-                    amfStep.Status = "failed";
-                    amfStep.FailureReason = "FFmpeg binary missing";
-                    qsvStep.Status = "failed";
-                    qsvStep.FailureReason = "FFmpeg binary missing";
-                    cpuStep.Status = "selected";
-                    report.SelectedEncoder = "libx264";
-                    _cachedProbeReport = report;
-                    _resolvedEncoder = "libx264";
-                    return report;
+                    if (!FfmpegNativeResolver.EnsureInitialized())
+                    {
+                        nvencStep.Status = "failed";
+                        nvencStep.FailureReason = "FFmpeg native libraries missing";
+                        amfStep.Status = "failed";
+                        amfStep.FailureReason = "FFmpeg native libraries missing";
+                        qsvStep.Status = "failed";
+                        qsvStep.FailureReason = "FFmpeg native libraries missing";
+                        cpuStep.Status = "selected";
+                        report.SelectedEncoder = "libx264";
+                        _cachedProbeReport = report;
+                        _resolvedEncoder = "libx264";
+                        return report;
+                    }
+
+                    Logger.Info("[PROBE] Native FFmpeg libraries detected. Continuing in-process encoder validation without spawning external FFmpeg processes.");
                 }
 
-                Logger.Info($"[PROBE] Probing hardware acceleration pipeline using FFmpeg: '{ffmpegPath}'");
+                Logger.Info($"[PROBE] Probing hardware acceleration pipeline using native FFmpeg bindings: '{ffmpegPath ?? FfmpegNativeResolver.ResolvedNativePath}'");
 
                 var detectedGpus = GetDetectedGpus();
                 report.DetectedGpus = detectedGpus;
@@ -140,7 +139,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                     g.Name.Contains("A100", StringComparison.OrdinalIgnoreCase) ||
                     g.Name.Contains("H100", StringComparison.OrdinalIgnoreCase));
 
-                // 1. Test NVIDIA NVENC
                 Logger.Info("[PROBE] Testing NVIDIA NVENC hardware acceleration...");
                 var (nvencOk, nvencError) = await TestEncoderSupportAsync(ffmpegPath, "h264_nvenc").ConfigureAwait(false);
                 if (nvencOk)
@@ -176,7 +174,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                     nvencStep.FailureReason = "Hardware / driver unavailable";
                 }
 
-                // 2. Test AMD AMF
                 Logger.Info("[PROBE] NVENC unavailable. Testing AMD AMF (Radeon) hardware acceleration...");
                 var (amfOk, amfError) = await TestEncoderSupportAsync(ffmpegPath, "h264_amf").ConfigureAwait(false);
                 if (amfOk)
@@ -193,7 +190,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                 amfStep.Status = "failed";
                 amfStep.FailureReason = "AMD GPU / driver unavailable";
 
-                // 3. Test Intel QuickSync (QSV)
                 Logger.Info("[PROBE] AMD AMF unavailable. Testing Intel Quick Sync (QSV) hardware acceleration...");
                 var (qsvOk, qsvError) = await TestEncoderSupportAsync(ffmpegPath, "h264_qsv").ConfigureAwait(false);
                 if (qsvOk)
@@ -209,7 +205,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                 qsvStep.Status = "failed";
                 qsvStep.FailureReason = "Intel QSV hardware unavailable";
 
-                // 4. Fallback to CPU Software (libx264)
                 cpuStep.Status = "selected";
                 report.SelectedEncoder = "libx264";
                 _cachedProbeReport = report;
@@ -237,56 +232,46 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
             return report.SelectedEncoder;
         }
 
-        private static async Task<(bool Supported, string ErrorMessage)> TestEncoderSupportAsync(string ffmpegPath, string encoderName)
+        private static unsafe Task<(bool Supported, string ErrorMessage)> TestEncoderSupportAsync(string? ffmpegPath, string encoderName)
         {
-            if (string.IsNullOrWhiteSpace(ffmpegPath))
-            {
-                Logger.Warn($"[PROBE] Cannot test {encoderName}: FFmpeg binary path was not provided.");
-                return (false, "FFmpeg binary path was not provided");
-            }
-
             try
             {
-                var psi = new ProcessStartInfo
+                if (!FfmpegNativeResolver.EnsureInitialized())
                 {
-                    FileName = ffmpegPath,
-                    Arguments = $"-hide_banner -loglevel error -f lavfi -i nullsrc=s=1920x1080:d=0.1 -c:v {encoderName} -f null -",
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
+                    Logger.Warn($"[PROBE] Native FFmpeg libraries unavailable while checking {encoderName}.");
+                    return Task.FromResult((false, "Native FFmpeg libraries unavailable"));
+                }
+
+                string? codecName = encoderName switch
+                {
+                    "h264_nvenc" => "h264_nvenc",
+                    "h264_amf" => "h264_amf",
+                    "h264_qsv" => "h264_qsv",
+                    "libx264" => "libx264",
+                    _ => null
                 };
 
-                using var proc = new Process { StartInfo = psi };
-                proc.Start();
-
-                string errorOutput = await proc.StandardError.ReadToEndAsync().ConfigureAwait(false);
-                var completed = await Task.Run(() => proc.WaitForExit(2000)).ConfigureAwait(false);
-
-                if (!completed)
+                if (string.IsNullOrEmpty(codecName))
                 {
-                    try { proc.Kill(); } catch { }
-                    Logger.Warn($"[PROBE] FFmpeg probe for {encoderName} timed out and was terminated.");
-                    return (false, "Probe execution timed out");
+                    return Task.FromResult((false, $"Unsupported encoder target: {encoderName}"));
                 }
 
-                if (proc.ExitCode != 0)
+                var codec = ffmpeg.avcodec_find_encoder_by_name(codecName);
+                if (codec == null)
                 {
-                    string details = errorOutput.Trim();
-                    Logger.Warn($"[PROBE] {encoderName} is not supported. FFmpeg ExitCode: {proc.ExitCode}. Error Details: {details}");
-                    return (false, details);
+                    return Task.FromResult((false, $"Native FFmpeg encoder '{codecName}' unavailable"));
                 }
 
-                return (true, string.Empty);
+                return Task.FromResult((true, string.Empty));
             }
             catch (Exception ex)
             {
-                Logger.Warn($"[PROBE] Probe execution for {encoderName} failed to start ({ex.Message}). Assuming unsupported.");
-                return (false, ex.Message);
+                Logger.Warn($"[PROBE] Native encoder probe for {encoderName} failed ({ex.Message}). Assuming unsupported.");
+                return Task.FromResult((false, ex.Message));
             }
         }
 
-                public static List<GpuHardwareInfo> GetDetectedGpus()
+        public static List<GpuHardwareInfo> GetDetectedGpus()
         {
             var list = new List<GpuHardwareInfo>();
             if (OperatingSystem.IsWindows())
@@ -342,8 +327,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
         {
             try
             {
-                // Enumerate operational non-loopback network interfaces (LAN/Ethernet/Wi-Fi)
-                // Air-gapped safe: avoids external socket connection attempts to 8.8.8.8
                 var interfaces = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
                     .Where(ni => ni.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up &&
                                  ni.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback &&
@@ -379,8 +362,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
             }
 
             var sysState = _telemetryEngine.GetSystemUsage();
-
-            // Route GPU telemetry collection based on operating system
             UpdateGpuMetrics(out double host3d, out double appNvenc);
 
             return new HardwareMetricsSnapshot
@@ -500,7 +481,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
         {
             lock (_gpuLock)
             {
-                // Cache for 2 seconds on Linux to prevent CPU spikes from frequent Process.Start invocations
                 if ((DateTime.UtcNow - _lastLinuxGpuRefresh).TotalSeconds < 2)
                 {
                     host3d = _cachedLinux3d;
@@ -510,7 +490,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
 
                 try
                 {
-                    // Primary probe: NVIDIA GPU adapter telemetry via nvidia-smi
                     var psi = new ProcessStartInfo
                     {
                         FileName = "nvidia-smi",
@@ -546,14 +525,13 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
 
                 try
                 {
-                    // Secondary probe fallback: AMD Radeon and Intel GPUs via Linux SysFs
-                    if (System.IO.File.Exists("/sys/class/drm/card0/device/gpu_busy_percent"))
+                    if (File.Exists("/sys/class/drm/card0/device/gpu_busy_percent"))
                     {
-                        string busy = System.IO.File.ReadAllText("/sys/class/drm/card0/device/gpu_busy_percent");
+                        string busy = File.ReadAllText("/sys/class/drm/card0/device/gpu_busy_percent");
                         if (double.TryParse(busy.Trim(), out double amdBusy))
                         {
                             _cachedLinux3d = Math.Round(amdBusy, 1);
-                            _cachedLinuxNvenc = 0; // SysFs does not expose discrete hardware encode load
+                            _cachedLinuxNvenc = 0;
 
                             host3d = _cachedLinux3d;
                             appNvenc = _cachedLinuxNvenc;
@@ -564,7 +542,6 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                 }
                 catch { }
 
-                // General fallback: return cached or zero value to preserve stability
                 _lastLinuxGpuRefresh = DateTime.UtcNow;
                 host3d = _cachedLinux3d;
                 appNvenc = _cachedLinuxNvenc;

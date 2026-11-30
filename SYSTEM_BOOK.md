@@ -109,6 +109,7 @@
 - **Live Latency**: Sub-second (200–400ms) glass-to-glass live fleet viewing in standard browsers via WebRTC (WHEP) and Low-Latency HLS.
 - **Reliability & Resilience**: 24/7 continuous recording with deterministic wall-clock chunk boundaries, automatic local buffering during network partition, self-healing process watchdogs, and non-blocking Near-Live file access.
 - **Air-Gapped Invariant**: **Zero outbound internet dependencies**. No CDNs, no external font services (e.g. Google Fonts), no remote license servers. 100% self-contained within internal subnets.
+- **Native Media Invariant (WP-104)**: All media probing, decoding, encoding, composition, waveform extraction, and frame extraction execute through the Core FFmpeg.AutoGen/native bindings. Media components do not resolve executable paths, package external media binaries, or launch media subprocesses. MediaMTX supervision remains a separate approved process boundary.
 
 ---
 
@@ -5625,7 +5626,7 @@ ITB-SCREEN-RECORDER.Core/
 ├── Compatibility/                         # 6. Backward Compatibility Layer
 │   └── LegacyCompatShims.cs               # Type forwarding and legacy namespace shims guaranteeing 100% zero breaking changes
 └── Media/                                 # 7. Managed In-Process Media Engine
-    └── Engine/                            # FfmpegInProcessEncoder, FfmpegInProcessProbe, ManagedMp4Probe, FfmpegInProcessAudioDecoder
+    └── Engine/                            # FfmpegInProcessEncoder, FfmpegInProcessProbe, ManagedMp4Probe, FfmpegInProcessAudioDecoder, FfmpegInProcessPipeline, FfmpegInProcessFrameExtractor, FfmpegNativeCapabilities
 ```
 
 ### 80.3 Backward Compatibility Guarantees (`LegacyCompatShims.cs`)
@@ -5653,6 +5654,31 @@ Following the total migration to in-process NuGet bindings (`FFmpeg.AutoGen` und
    - Replaced the agent EULA `License.rtf` with a clean, modern enterprise End User License Agreement that declares all proprietary rights and references only permissive third-party open-source components.
    - Cleaned legacy `chmod +x` commands referencing `ffmpeg` and `ffprobe` in Linux installer scripts (`setup.sh`).
 3. **MediaMTX Retained**: MediaMTX remains licensed under MIT in `ITB-SCREEN-RECORDER.Server.Installer` (`LICENSE-MEDIAMTX.txt`), accurately reflecting server streaming dependencies.
+
+---
+
+## 82. Native-Only FFmpeg Pipeline Completion & In-Process Media Composition Engine (WP-104, 2026-11-30)
+
+### 82.1 Core Media Contracts & In-Process Engine Expansion
+To eliminate all remaining external `ffmpeg.exe` / `ffprobe.exe` binary discovery and subprocess execution across `Extractor`, `ExtractorAdvanced`, and `Core`:
+1. **`IMediaCompositionEngine` & `FfmpegInProcessPipeline` (`Core/Contracts/Media/`, `Core/Media/Engine/`)**:
+   - Unified in-process FFmpeg.AutoGen engine replacing subprocess invocations for:
+     - **Synthetic & Bridge Video Generation** (`GenerateSyntheticVideoAsync`): Drives `FfmpegInProcessEncoder` in-memory to synthesize H.264/AAC MP4 gap slates and test fixtures using pooled buffers (`ArrayPool<byte>.Shared`), decoding procedural BMP headers directly to BGRA.
+     - **Zero-CPU Fragmented MP4 Remuxing & Manifest Concat** (`RemuxToStreamAsync`, `ConcatManifestToStreamAsync`, `ConcatManifestToFileAsync`): Parses FFmpeg concat manifests (`inpoint`, `outpoint`, `duration`) in C# and remuxes packets into fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`) via a custom `AVIOContext` write callback.
+     - **Variable-Speed Playback Transcoding** (`TranscodeToStreamAsync`): Performs in-process frame stepping, `sws_scale` downscaling, and H.264 fragmented MP4 streaming directly to HTTP pipelines.
+     - **Track & Studio Composition** (`ExecuteCompositionAsync`): Executes synchronized track cutting and multi-station canvas composition against `NativeCompositionRequest` contracts with progress reporting and cancellation propagation.
+2. **Native Frame Extraction & Capability Probing**:
+   - `FfmpegInProcessFrameExtractor`: Extracts video keyframe BMP snapshots in-process for near-live DVR scrubbing.
+   - `FfmpegNativeCapabilities`: Queries `avcodec_find_encoder_by_name` natively without spawning test processes.
+
+### 82.2 Subprocess & Binary Path Elimination Across Services
+1. **`Extractor` & `ExtractorAdvanced` Migration**:
+   - Migrated `DummyVideoGenerator`, `BridgeVideoGenerator`, `FfmpegConcatRunner`, `ExtractorService`, `SynchronizedTrackCutter`, `AdvanceJobManager`, and `ExtractorAdvancedController` playback streaming (`System.IO.Pipelines.Pipe` async bridge to `Response.Body`) to `IMediaCompositionEngine` / `FfmpegInProcessPipeline`.
+   - `NoSignalPatternService` synthesizes tactical "No Signal" and black tile BMP bytes procedurally in-memory without invoking `ffmpeg.exe`.
+   - `AppConfig`, `FfmpegBinaryResolver`, and `AdvancedFfmpegBinaryResolver` return `string.Empty` / `false` for legacy binary path lookups, ensuring zero filesystem/PATH searches for external media binaries.
+2. **AppSec & V&V Verification (`NativeOnlyMediaPipelineTests`)**:
+   - Zero `ProcessStartInfo` references remain in production `Extractor`, `ExtractorAdvanced`, or `Core/Media` pipelines (only OS daemon/GPU/certificate utilities such as `MediaMtxSupervisorWorker`, `AgentSupervisorService`, and `nvidia-smi` telemetry remain).
+   - Verified 100% pass across all `.NET` tests (including `DiscreteAudioExportEndToEndTests` and `NativeOnlyMediaPipelineTests`) and all `ExtractorAdvanced/Client` Node tests.
 
 ---
 

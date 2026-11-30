@@ -2,9 +2,9 @@
 // File: Features/ExtractorAdvanced/Services/AdvanceJobManager.cs
 // ==========================================
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO;
 using System.Linq;
@@ -16,6 +16,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ITB_SCREEN_RECORDER.Core.Configuration;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
 using ITB_SCREEN_RECORDER.Features.Extractor.Data.Repositories;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
 using ITB_SCREEN_RECORDER.Core.Contracts.Topology;
@@ -1328,7 +1329,6 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 return;
             }
 
-            string ffmpegPath = _binaryResolver.ResolveFfmpeg();
             var inputArgsBuilder = new System.Text.StringBuilder();
             for (int i = 0; i < tracks.Count; i++)
             {
@@ -1595,22 +1595,16 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 filterComplex += $" [vbase]fps=fps={targetFps}:round=near,format=yuv420p[outv]";
             }
 
-            var (_, _, masterBitrateKbps) = ParseQualityResolution(job.Resolution ?? job.VideoQuality);
-            string encArgs = _binaryResolver.GetOptimalVideoEncoderArgs(bitrateKbps: masterBitrateKbps);
-            string creationUtcIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
-
-            string arguments = $"-nostdin -v error -progress pipe:1 " +
-                               $"{inputArgsBuilder} " +
-                               $"-filter_complex \"{filterComplex}\" " +
-                               $"-map \"[outv]\" {audioMapOption} " +
-                               $"{encArgs} " +
-                               $"-fps_mode cfr -r {targetFps} " +
-                               $"-metadata creation_time=\"{creationUtcIso}\" " +
-                               $"-movflags +faststart " +
-                               $"-y \"{finalMp4Path.Replace('\\', '/')}\"";
-
-            _advLogger.LogInformation("[AdvanceJobManager] Running master MP4 composition: {Args}", arguments);
-            await ExecuteCompositionFfmpegAsync(ffmpegPath, arguments, "FFmpeg master composition failed", progress, ct);
+            _advLogger.LogInformation("[AdvanceJobManager] Running native master MP4 composition to {Path}", finalMp4Path);
+            await ExecuteNativeCompositionAsync(
+                tracks.Select(t => t.FilePath).ToList(),
+                filterComplex,
+                finalMp4Path,
+                _binaryResolver.GetCapabilities().VideoEncoder,
+                targetFps,
+                "FFmpeg master composition failed",
+                progress,
+                ct);
         }
 
         private async Task ComposeCustomCanvasMasterMp4Async(
@@ -1622,7 +1616,6 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
             IProgress<(double SecondsProcessed, double Fps, double SpeedMultiplier)>? progress = null,
             CancellationToken ct = default)
         {
-            string ffmpegPath = _binaryResolver.ResolveFfmpeg();
             var inputArgsBuilder = new System.Text.StringBuilder();
             for (int i = 0; i < tracks.Count; i++)
             {
@@ -1939,21 +1932,16 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 filterBuilder.Append($" [vbase]fps=fps={targetFps}:round=near,format=yuv420p[outv]");
             }
 
-            string encArgs = _binaryResolver.GetOptimalVideoEncoderArgs(bitrateKbps: targetBitrateKbps);
-            string creationUtcIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
-
-            string arguments = $"-nostdin -v error -progress pipe:1 " +
-                               $"{inputArgsBuilder} " +
-                               $"-filter_complex \"{filterBuilder}\" " +
-                               $"-map \"[outv]\" {audioMapOption} " +
-                               $"{encArgs} " +
-                               $"-fps_mode cfr -r {targetFps} " +
-                               $"-metadata creation_time=\"{creationUtcIso}\" " +
-                               $"-movflags +faststart " +
-                               $"-y \"{finalMp4Path.Replace('\\', '/')}\"";
-
-            _advLogger.LogInformation("[AdvanceJobManager] Running custom canvas MP4 composition: {Args}", arguments);
-            await ExecuteCompositionFfmpegAsync(ffmpegPath, arguments, "FFmpeg custom canvas composition failed", progress, ct);
+            _advLogger.LogInformation("[AdvanceJobManager] Running native custom canvas MP4 composition to {Path}", finalMp4Path);
+            await ExecuteNativeCompositionAsync(
+                tracks.Select(t => t.FilePath).ToList(),
+                filterBuilder.ToString(),
+                finalMp4Path,
+                _binaryResolver.GetCapabilities().VideoEncoder,
+                targetFps,
+                "FFmpeg custom canvas composition failed",
+                progress,
+                ct);
         }
 
         private bool ProbeFileHasAudio(string filePath)
@@ -2545,80 +2533,39 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
 
             return false;
         }
-        private static async Task ExecuteCompositionFfmpegAsync(
-            string ffmpegPath,
-            string arguments,
+        private static async Task ExecuteNativeCompositionAsync(
+            IReadOnlyList<string> inputFiles,
+            string? filterComplex,
+            string outputPath,
+            string videoEncoderName,
+            int fps,
             string failurePrefix,
             IProgress<(double SecondsProcessed, double Fps, double SpeedMultiplier)>? progress,
             CancellationToken ct)
         {
-            var startInfo = new ProcessStartInfo
+            var inputs = inputFiles
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Select(p => new NativeCompositionInput
+                {
+                    PathOrManifest = p,
+                    IsConcatManifest = p.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                })
+                .ToList();
+
+            var request = new NativeCompositionRequest
             {
-                FileName = ffmpegPath,
-                Arguments = arguments,
-                RedirectStandardError = true,
-                RedirectStandardOutput = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
+                Inputs = inputs,
+                FilterComplex = filterComplex,
+                OutputPath = outputPath,
+                VideoEncoderName = string.IsNullOrWhiteSpace(videoEncoderName) ? "libx264" : videoEncoderName,
+                Fps = fps > 0 ? fps : 30.0
             };
 
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            ExtractorGarbageCollectorService.TrackProcess(process.Id);
-
-            try
+            IMediaCompositionEngine pipeline = new FfmpegInProcessPipeline();
+            bool ok = await pipeline.ExecuteCompositionAsync(request, progress, ct).ConfigureAwait(false);
+            if (!ok)
             {
-                var readProgressTask = Task.Run(async () =>
-                {
-                    using var reader = process.StandardOutput;
-                    string? line;
-                    double currentSeconds = 0;
-                    double currentFps = 0;
-                    double currentSpeed = 1.0;
-
-                    while ((line = await reader.ReadLineAsync(ct)) != null)
-                    {
-                        var parts = line.Split('=', 2);
-                        if (parts.Length != 2) continue;
-
-                        string key = parts[0].Trim();
-                        string val = parts[1].Trim();
-
-                        if (key == "out_time_us" && long.TryParse(val, out long us))
-                        {
-                            currentSeconds = Math.Max(currentSeconds, us / 1_000_000.0);
-                            progress?.Report((currentSeconds, currentFps, currentSpeed));
-                        }
-                        else if (key == "fps" && double.TryParse(val, NumberStyles.Any, CultureInfo.InvariantCulture, out double f))
-                        {
-                            currentFps = f;
-                        }
-                        else if (key == "speed")
-                        {
-                            string sClean = val.TrimEnd('x', 'X').Trim();
-                            if (double.TryParse(sClean, NumberStyles.Any, CultureInfo.InvariantCulture, out double sp) && sp > 0)
-                            {
-                                currentSpeed = sp;
-                            }
-                        }
-                        else if (key == "progress")
-                        {
-                            progress?.Report((currentSeconds, currentFps, currentSpeed));
-                        }
-                    }
-                }, ct);
-
-                string stderr = await process.StandardError.ReadToEndAsync(ct);
-                await Task.WhenAll(process.WaitForExitAsync(ct), readProgressTask);
-
-                if (process.ExitCode != 0)
-                {
-                    throw new InvalidOperationException($"{failurePrefix} with exit code {process.ExitCode}: {stderr}");
-                }
-            }
-            finally
-            {
-                try { ExtractorGarbageCollectorService.UntrackProcess(process.Id); } catch { }
+                throw new InvalidOperationException($"{failurePrefix}: native in-process composition failed.");
             }
         }
 

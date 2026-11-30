@@ -48,39 +48,46 @@ namespace ITBRecorderAgent.Engine
             return Task.Run(() =>
             {
                 Logger.Info("[WORKER:AUDIO-PACER] Audio watchdog/pacer loop started.");
-                while (isSessionActive() && !ct.IsCancellationRequested)
+                try
                 {
-                    if (_sessionStartTicks > 0)
+                    while (!ct.IsCancellationRequested && isSessionActive())
                     {
-                        double elapsedSec = Stopwatch.GetElapsedTime(_sessionStartTicks).TotalSeconds;
-                        long expectedBytes = (long)(elapsedSec * BytesPerSec);
-                        expectedBytes -= (expectedBytes % 8);
-
-                        long currentBytes = Interlocked.Read(ref _totalAudioBytes);
-                        long gapMs = (long)Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastRealAudioTicks)).TotalMilliseconds;
-
-                        // Fail-safe watchdog: Only inject synthetic silence if hardware audio stopped completely for > 500ms
-                        if (gapMs >= 500 && expectedBytes > currentBytes)
+                        if (_sessionStartTicks > 0)
                         {
-                            long missingBytes = expectedBytes - currentBytes;
-                            int bytesToSend = (int)Math.Min(missingBytes, _silenceBuffer.Length);
-                            bytesToSend -= (bytesToSend % 8);
+                            double elapsedSec = Stopwatch.GetElapsedTime(_sessionStartTicks).TotalSeconds;
+                            long expectedBytes = (long)(elapsedSec * BytesPerSec);
+                            expectedBytes -= (expectedBytes % 8);
 
-                            var ffmpeg = getActiveFfmpeg();
-                            if (bytesToSend > 0 && ffmpeg != null && ffmpeg.IsRunning && ffmpeg.HasAudio)
+                            long currentBytes = Interlocked.Read(ref _totalAudioBytes);
+                            long gapMs = (long)Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastRealAudioTicks)).TotalMilliseconds;
+
+                            // Fail-safe watchdog: Only inject synthetic silence if hardware audio stopped completely for > 500ms
+                            if (gapMs >= 500 && expectedBytes > currentBytes)
                             {
-                                ffmpeg.WriteAudioData(_silenceBuffer, 0, bytesToSend);
-                                Interlocked.Add(ref _totalAudioBytes, bytesToSend);
-                                onBytesPushed(bytesToSend);
+                                long missingBytes = expectedBytes - currentBytes;
+                                int bytesToSend = (int)Math.Min(missingBytes, _silenceBuffer.Length);
+                                bytesToSend -= (bytesToSend % 8);
 
-                                Logger.Warn($"[WORKER:AUDIO-PACER] Injected {bytesToSend} bytes of synthetic silence. WASAPI silent gap: {gapMs}ms, Net deficit: {missingBytes} bytes.");
+                                var ffmpeg = getActiveFfmpeg();
+                                if (bytesToSend > 0 && ffmpeg != null && ffmpeg.IsRunning && ffmpeg.HasAudio)
+                                {
+                                    ffmpeg.WriteAudioData(_silenceBuffer, 0, bytesToSend);
+                                    Interlocked.Add(ref _totalAudioBytes, bytesToSend);
+                                    onBytesPushed(bytesToSend);
+
+                                    Logger.Warn($"[WORKER:AUDIO-PACER] Injected {bytesToSend} bytes of synthetic silence. WASAPI silent gap: {gapMs}ms, Net deficit: {missingBytes} bytes.");
+                                }
                             }
                         }
+
+                        Thread.Sleep(20);
                     }
-                    Thread.Sleep(20);
                 }
-                Logger.Info("[WORKER:AUDIO-PACER] Audio watchdog/pacer loop stopped.");
-            }, ct);
+                finally
+                {
+                    Logger.Info("[WORKER:AUDIO-PACER] Audio watchdog/pacer loop stopped.");
+                }
+            }, CancellationToken.None);
         }
 
         public Task RunPacerLoopAsync(IMediaStreamEncoder ffmpeg, Action<long> onBytesPushed, Func<bool> isSessionActive, CancellationToken ct)

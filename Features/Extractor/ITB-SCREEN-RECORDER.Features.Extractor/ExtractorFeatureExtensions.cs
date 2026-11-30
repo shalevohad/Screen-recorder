@@ -39,8 +39,7 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor
                 {
                     rootObj[ExtractorOptions.SectionName] = new System.Text.Json.Nodes.JsonObject
                     {
-                        [nameof(ExtractorOptions.FfmpegPath)] = "",
-                        [nameof(ExtractorOptions.MaxConcurrentFfmpegProcesses)] = 4
+                        [nameof(ExtractorOptions.MaxConcurrentMediaOperations)] = 4
                     };
 
                     var writeOptions = new System.Text.Json.JsonSerializerOptions { WriteIndented = true };

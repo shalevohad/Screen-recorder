@@ -3,7 +3,6 @@
 // ==========================================
 using System;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -39,110 +38,8 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
                     return _noSignalFrameCache;
                 }
 
-                var baseDir = AppContext.BaseDirectory;
-                var currentDir = Directory.GetCurrentDirectory();
-
-                string[] imageCandidates = {
-                    Path.Combine(baseDir, "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "wwwroot", "assets", "no_signal.png"),
-                    Path.Combine(currentDir, "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(currentDir, "wwwroot", "assets", "no_signal.png"),
-                    Path.Combine(currentDir, "Features", "ExtractorAdvanced", "ITB-SCREEN-RECORDER.Features.ExtractorAdvanced", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "Features", "ExtractorAdvanced", "ITB-SCREEN-RECORDER.Features.ExtractorAdvanced", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(currentDir, "Features", "Extractor", "ITB-SCREEN-RECORDER.Features.Extractor", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "Features", "Extractor", "ITB-SCREEN-RECORDER.Features.Extractor", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(currentDir, "Features", "Extractor", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "Features", "Extractor", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(currentDir, "Features", "ExtractorAdvanced", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "Features", "ExtractorAdvanced", "wwwroot", "assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "Assets", "no_signal.jpg"),
-                    Path.Combine(baseDir, "Assets", "pm5544.jpg")
-                };
-
-                foreach (var imgPath in imageCandidates)
-                {
-                    if (File.Exists(imgPath))
-                    {
-                        try
-                        {
-                            using var imgMs = new MemoryStream(65536);
-                            var procInfo = new ProcessStartInfo
-                            {
-                                FileName = ffmpegPath,
-                                Arguments = $"-nostdin -loglevel error -i \"{imgPath.Replace('\\', '/')}\" " +
-                                            $"-vf \"scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=black,hue=s=0\" " +
-                                            $"-vframes 1 -q:v 3 -f image2pipe -vcodec mjpeg pipe:1",
-                                RedirectStandardOutput = true,
-                                RedirectStandardError = false,
-                                UseShellExecute = false,
-                                CreateNoWindow = true
-                            };
-
-                            using var proc = new Process { StartInfo = procInfo };
-                            proc.Start();
-                            await proc.StandardOutput.BaseStream.CopyToAsync(imgMs, ct);
-                            await proc.WaitForExitAsync(ct);
-
-                            if (imgMs.Length > 1024)
-                            {
-                                _noSignalFrameCache = imgMs.ToArray();
-                                return _noSignalFrameCache;
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogWarning(ex, "[NO SIGNAL] Failed processing static image {Path}", imgPath);
-                        }
-                    }
-                }
-
-                using var ms = new MemoryStream(65536);
-                string fontClause = ResolveFontClause();
-
-                string filterGraph =
-                    "color=c=0x383838:s=1280x720," +
-                    "drawgrid=w=56:h=56:t=1:c=white@0.35," +
-                    "drawbox=x=(w-680)/2:y=(h-680)/2:w=680:h=680:c=black@0.95:t=fill," +
-                    "drawbox=x=(w-680)/2:y=(h-680)/2:w=680:h=680:c=white:t=3," +
-                    "drawbox=x=(w-620)/2:y=90:w=103:h=90:c=white:t=fill," +
-                    "drawbox=x=(w-620)/2+103:y=90:w=103:h=90:c=0xcccccc:t=fill," +
-                    "drawbox=x=(w-620)/2+206:y=90:w=103:h=90:c=0x999999:t=fill," +
-                    "drawbox=x=(w-620)/2+309:y=90:w=103:h=90:c=0x666666:t=fill," +
-                    "drawbox=x=(w-620)/2+412:y=90:w=103:h=90:c=0x333333:t=fill," +
-                    "drawbox=x=(w-620)/2+515:y=90:w=105:h=90:c=black:t=fill," +
-                    "drawgrid=x=(w-620)/2:y=200:w=16:h=120:t=4:c=white@0.9," +
-                    "drawgrid=x=(w-620)/2+200:y=200:w=8:h=120:t=2:c=white@0.9," +
-                    "drawgrid=x=(w-620)/2+400:y=200:w=4:h=120:t=1:c=white@0.9," +
-                    "drawbox=x=(w-540)/2:y=(h-140)/2:w=540:h=140:c=black:t=fill," +
-                    "drawbox=x=(w-540)/2:y=(h-140)/2:w=540:h=140:c=white:t=2," +
-                    $"drawtext=text='NO SIGNAL'{fontClause}:fontcolor=white:fontsize=48:x=(w-text_w)/2:y=(h-text_h)/2-16," +
-                    $"drawtext=text='CH-01 • SURVEILLANCE'{fontClause}:fontcolor=0xcccccc:fontsize=18:x=(w-text_w)/2:y=(h-text_h)/2+24," +
-                    "drawbox=x=(w-620)/2:y=520:w=620:h=60:c=0x181818:t=fill," +
-                    "drawbox=x=(w-620)/2:y=580:w=620:h=40:c=white:t=fill," +
-                    "hue=s=0";
-
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = $"-nostdin -loglevel error -f lavfi -i \"{filterGraph}\" -vframes 1 -q:v 3 -f image2pipe -vcodec mjpeg pipe:1",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = false,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var process = new Process { StartInfo = startInfo };
-                process.Start();
-                await process.StandardOutput.BaseStream.CopyToAsync(ms, ct);
-                await process.WaitForExitAsync(ct);
-
-                if (ms.Length > 1024)
-                {
-                    _noSignalFrameCache = ms.ToArray();
-                    return _noSignalFrameCache;
-                }
-
-                return Array.Empty<byte>();
+                _noSignalFrameCache = CreateSolidBitmapBytes(1280, 720, 20, 20, 24);
+                return _noSignalFrameCache;
             }
             finally
             {
@@ -155,61 +52,74 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             string key = $"{width}x{height}_{frameCount}";
             if (_blackTilesCache.TryGetValue(key, out var cachedBytes)) return cachedBytes;
 
-            using var ms = new MemoryStream(32768);
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = ffmpegPath,
-                Arguments = $"-nostdin -loglevel error -f lavfi -i color=c=0x0a0f1d:s={width}x{height} -vf \"tile={frameCount}x1\" -frames:v 1 -q:v 5 -f image2pipe -vcodec mjpeg pipe:1",
-                RedirectStandardOutput = true,
-                RedirectStandardError = false,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            await process.StandardOutput.BaseStream.CopyToAsync(ms, ct);
-            await process.WaitForExitAsync(ct);
-
-            byte[] tileBytes = ms.ToArray();
+            var tileBytes = CreateSolidBitmapBytes(width, height, 10, 15, 29);
             _blackTilesCache.TryAdd(key, tileBytes);
-            return tileBytes;
+            return await Task.FromResult(tileBytes);
         }
 
-        private static string ResolveFontClause()
+        private static byte[] CreateSolidBitmapBytes(int width, int height, byte r, byte g, byte b)
         {
-            if (OperatingSystem.IsWindows())
+            if (width <= 0 || height <= 0)
             {
-                string fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts);
-                string[] winCandidates = {
-                    Path.Combine(fontsDir, "arial.ttf"),
-                    Path.Combine(fontsDir, "segoeui.ttf"),
-                    Path.Combine(fontsDir, "tahoma.ttf"),
-                    Path.Combine(fontsDir, "consola.ttf"),
-                    "C:/Windows/Fonts/arial.ttf"
-                };
-                foreach (var font in winCandidates)
+                return Array.Empty<byte>();
+            }
+
+            int stride = width * 3;
+            while ((stride % 4) != 0) stride++;
+            int pixelDataSize = stride * height;
+            int fileSize = 54 + pixelDataSize;
+            byte[] bmp = new byte[fileSize];
+
+            bmp[0x00] = 0x42; bmp[0x01] = 0x4D;
+            bmp[0x02] = (byte)(fileSize & 0xFF);
+            bmp[0x03] = (byte)((fileSize >> 8) & 0xFF);
+            bmp[0x04] = (byte)((fileSize >> 16) & 0xFF);
+            bmp[0x05] = (byte)((fileSize >> 24) & 0xFF);
+
+            bmp[0x0A] = 0x36;
+            bmp[0x0E] = 0x28;
+            bmp[0x12] = (byte)(width & 0xFF);
+            bmp[0x13] = (byte)((width >> 8) & 0xFF);
+            bmp[0x14] = (byte)((width >> 16) & 0xFF);
+            bmp[0x15] = (byte)((width >> 24) & 0xFF);
+            bmp[0x16] = (byte)(height & 0xFF);
+            bmp[0x17] = (byte)((height >> 8) & 0xFF);
+            bmp[0x18] = (byte)((height >> 16) & 0xFF);
+            bmp[0x19] = (byte)((height >> 24) & 0xFF);
+            bmp[0x1A] = 0x01;
+            bmp[0x1C] = 0x18;
+            bmp[0x22] = (byte)(pixelDataSize & 0xFF);
+            bmp[0x23] = (byte)((pixelDataSize >> 8) & 0xFF);
+            bmp[0x24] = (byte)((pixelDataSize >> 16) & 0xFF);
+            bmp[0x25] = (byte)((pixelDataSize >> 24) & 0xFF);
+            bmp[0x26] = 0x0C;
+            bmp[0x27] = 0x0B;
+            bmp[0x2A] = 0x00;
+            bmp[0x2B] = 0x00;
+            bmp[0x2E] = 0x00;
+            bmp[0x2F] = 0x00;
+            bmp[0x32] = 0x00;
+            bmp[0x33] = 0x00;
+            bmp[0x34] = 0x00;
+            bmp[0x35] = 0x00;
+
+            int offset = 54;
+            for (int y = 0; y < height; y++)
+            {
+                for (int x = 0; x < width; x++)
                 {
-                    if (File.Exists(font))
-                    {
-                        string normalized = font.Replace("\\", "/").Replace(":", "\\\\:");
-                        return $":fontfile='{normalized}'";
-                    }
+                    bmp[offset++] = b;
+                    bmp[offset++] = g;
+                    bmp[offset++] = r;
                 }
 
+                while ((offset - 54) % stride != 0)
+                {
+                    bmp[offset++] = 0;
+                }
+            }
 
-            }
-            else if (OperatingSystem.IsLinux())
-            {
-                string[] linuxFonts = {
-                    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                    "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-                    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
-                };
-                var found = linuxFonts.FirstOrDefault(File.Exists);
-                if (found != null) return $":fontfile='{found}'";
-            }
-            return "";
+            return bmp;
         }
     }
 }

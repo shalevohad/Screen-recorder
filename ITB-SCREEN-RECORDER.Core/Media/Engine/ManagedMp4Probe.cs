@@ -11,10 +11,8 @@ using ITB_SCREEN_RECORDER.Core.Media.Models;
 namespace ITB_SCREEN_RECORDER.Core.Media.Engine
 {
     /// <summary>
-    /// Pure managed, zero-dependency ISO Base Media File Format (MP4 / MOV) container and stream probe.
-    /// Extracts video/audio geometry, codecs, sample rates, channel layouts, framerates, and forensic metadata (itb_start_epoch_ms)
-    /// in sub-millisecond time entirely in-memory without spawning external ffprobe.exe or requiring native C shared libraries.
-    /// Strictly complies with Rule 10 (non-locking file access: FileShare.ReadWrite | FileShare.Delete).
+    /// Managed MP4/Mov fallback probe used when native FFmpeg bindings are unavailable.
+    /// Runs entirely in-memory without spawning external process binaries or requiring native C shared libraries.
     /// </summary>
     public static class ManagedMp4Probe
     {

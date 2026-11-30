@@ -60,28 +60,6 @@
 		</Content>
 	</ItemGroup>
 
-	<!-- ========================================== -->
-	<!-- ניהול בינאריים של FFmpeg לפי מערכת הפעלה     -->
-	<!-- ========================================== -->
-
-	<!-- עבור Windows: העתקת הכלים מתיקיית Tools/Win לשורש הפלט -->
-	<ItemGroup Condition="'$(RuntimeIdentifier)' == '' Or $(RuntimeIdentifier.StartsWith('win'))">
-		<None Update="Tools\Win\**">
-			<TargetPath>%(Filename)%(Extension)</TargetPath>
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-		</None>
-	</ItemGroup>
-
-	<!-- עבור Linux: העתקת הכלים מתיקיית Tools/Linux לשורש הפלט -->
-	<ItemGroup Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('linux'))">
-		<None Update="Tools/Linux/**">
-			<TargetPath>%(Filename)%(Extension)</TargetPath>
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-		</None>
-	</ItemGroup>
-
 	<ItemGroup>
 		<Folder Include="Client\src\components\Modals\" />
 		<Folder Include="Client\src\components\ExportMonitor\" />

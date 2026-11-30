@@ -16,7 +16,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
     /// <summary>
     /// High-performance, in-process media container and stream probe using native FFmpeg shared libraries (FFmpeg.AutoGen).
     /// Extracts video/audio geometry, codecs, framerates, and forensic metadata (itb_start_epoch_ms)
-    /// in microseconds entirely in-memory without spawning external ffprobe.exe processes.
+    /// in microseconds entirely in-memory without spawning external processes.
     /// Strictly complies with Rule 10 (non-locking probe parameters: -analyzeduration 1M -probesize 1M -threads 2).
     /// </summary>
     public unsafe class FfmpegInProcessProbe : IMediaProbeService

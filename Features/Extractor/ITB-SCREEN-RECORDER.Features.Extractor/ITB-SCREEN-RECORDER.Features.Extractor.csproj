@@ -39,7 +39,7 @@
 		<Exec Command="npm run build" WorkingDirectory="Client" ContinueOnError="false" />
 	</Target>
 
-	<!-- הכללת תוצרי ה-Web, ה-Bin והמניפסט בפלט ה-Build וה-Publish -->
+  <!-- הכללת תוצרי ה-Web והמניפסט בפלט ה-Build וה-Publish -->
 	<ItemGroup>
 		<None Update="wwwroot\**">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

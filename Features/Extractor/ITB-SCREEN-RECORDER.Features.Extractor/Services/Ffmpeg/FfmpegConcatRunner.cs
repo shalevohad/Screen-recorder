@@ -2,19 +2,19 @@
 // File: Features/Extractor/Services/FfmpegConcatRunner.cs
 // ==========================================
 using System;
-using System.Diagnostics;
 using System.IO;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using Microsoft.Extensions.Logging;
 
 namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
 {
     public class FfmpegConcatRunner : IFfmpegConcatRunner
     {
-        private readonly string _ffmpegPath;
         private readonly IFfmpegBinaryResolver _binaryResolver;
+        private readonly IMediaCompositionEngine _pipeline = new FfmpegInProcessPipeline();
         private readonly ILogger<FfmpegConcatRunner> _logger;
 
         public FfmpegConcatRunner(
@@ -23,8 +23,7 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
         {
             _logger = logger;
             _binaryResolver = binaryResolver;
-            _ffmpegPath = binaryResolver.ResolveFfmpeg();
-            _logger.LogInformation("Extractor initialized FFmpeg at: {Path}", _ffmpegPath);
+            _logger.LogInformation("Extractor initialized native in-process FFmpeg concat runner.");
         }
 
         public virtual async Task ExecuteStreamCopyAsync(string concatManifestContent, Stream destinationStream, CancellationToken ct)
@@ -35,89 +34,19 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             }
 
             bool hasDummyGaps = concatManifestContent.Contains("dummy", StringComparison.OrdinalIgnoreCase);
+            var caps = _binaryResolver.GetCapabilities();
 
-            string tempManifestPath = Path.Combine(Path.GetTempPath(), $"concat_{Guid.NewGuid():N}.txt");
-            await File.WriteAllTextAsync(tempManifestPath, concatManifestContent, new UTF8Encoding(false), ct);
+            bool ok = await _pipeline.ConcatManifestToStreamAsync(
+                concatManifestContent,
+                destinationStream,
+                hasDummyGaps,
+                caps.VideoEncoder,
+                ct).ConfigureAwait(false);
 
-            string creationUtcIso = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
-
-            string arguments;
-            if (hasDummyGaps)
+            if (!ok)
             {
-                var caps = _binaryResolver.GetCapabilities();
-                string encoderArgs = _binaryResolver.GetOptimalVideoEncoderArgs();
-
-                _logger.LogInformation("[FFmpeg Runner] Gaps/Dummy segments detected. Re-encoding using: {Hardware} ({Encoder})",
-                    caps.HardwareType, caps.VideoEncoder);
-
-                arguments = $"-f concat -safe 0 -i \"{tempManifestPath.Replace('\\', '/')}\" " +
-                            $"{encoderArgs} -c:a aac -b:a 128k " +
-                            $"-metadata creation_time=\"{creationUtcIso}\" " +
-                            $"-movflags frag_keyframe+empty_moov+default_base_moof " +
-                            $"-f mp4 pipe:1";
-            }
-            else
-            {
-                arguments = $"-f concat -safe 0 -i \"{tempManifestPath.Replace('\\', '/')}\" " +
-                            $"-c copy -avoid_negative_ts make_zero " +
-                            $"-metadata creation_time=\"{creationUtcIso}\" " +
-                            $"-movflags frag_keyframe+empty_moov " +
-                            $"-f mp4 pipe:1";
-            }
-
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = _ffmpegPath,
-                Arguments = arguments,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-
-            using var process = new Process { StartInfo = startInfo };
-
-            try
-            {
-                process.Start();
-                ExtractorGarbageCollectorService.TrackProcess(process.Id);
-
-                using var registration = ct.Register(() =>
-                {
-                    try
-                    {
-                        if (!process.HasExited)
-                        {
-                            process.Kill(entireProcessTree: true);
-                        }
-                    }
-                    catch { }
-                });
-
-                var stderrTask = process.StandardError.ReadToEndAsync(ct);
-
-                await process.StandardOutput.BaseStream.CopyToAsync(destinationStream, 81920, ct);
-                await process.WaitForExitAsync(ct);
-
-                if (process.ExitCode != 0)
-                {
-                    string stderrOutput = await stderrTask;
-                    _logger.LogError("FFmpeg failed with exit code {ExitCode}: {Error}", process.ExitCode, stderrOutput);
-                    throw new InvalidOperationException($"FFmpeg exited with code {process.ExitCode}: {stderrOutput}");
-                }
-            }
-            finally
-            {
-                try
-                {
-                    ExtractorGarbageCollectorService.UntrackProcess(process.Id);
-                }
-                catch { }
-
-                if (File.Exists(tempManifestPath))
-                {
-                    try { File.Delete(tempManifestPath); } catch { }
-                }
+                _logger.LogError("[FFmpeg Runner] Native in-process concat failed.");
+                throw new InvalidOperationException("Native in-process FFmpeg concat failed.");
             }
         }
     }

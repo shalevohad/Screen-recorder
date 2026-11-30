@@ -15,7 +15,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
 {
     /// <summary>
     /// High-performance, in-process hardware-accelerated video & audio encoder using native FFmpeg NuGet bindings (FFmpeg.AutoGen).
-    /// Eliminates the need to spawn external ffmpeg.exe processes by executing compression and RTMP streaming entirely in-memory.
+    /// Eliminates the need to spawn external processes by executing compression and RTMP streaming entirely in-memory.
     /// Centralized in Core to serve AgentWorker, Extractor, and ExtractorAdvanced Studio pipelines.
     /// </summary>
     public unsafe class FfmpegInProcessEncoder : IMediaStreamEncoder

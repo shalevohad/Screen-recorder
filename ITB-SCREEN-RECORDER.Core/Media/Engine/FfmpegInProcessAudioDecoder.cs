@@ -15,7 +15,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
     /// <summary>
     /// High-performance, in-process audio decoder using native FFmpeg shared libraries (FFmpeg.AutoGen).
     /// Decodes compressed audio tracks (AAC/MP3/Opus) directly in-memory and extracts normalized waveform peak envelopes
-    /// without spawning external ffmpeg.exe processes or stressing OS pipe buffers.
+    /// without spawning external processes or stressing OS pipe buffers.
     /// </summary>
     public unsafe class FfmpegInProcessAudioDecoder : IAudioDecoderService
     {

@@ -118,13 +118,6 @@
 			<CopyToPublishDirectory>Always</CopyToPublishDirectory>
 		</None>
 
-		<!-- 💡 העתקת כלי FFmpeg ו-FFprobe וכלי הדיאגנוסטיקה עבור שרת Windows -->
-		<None Include="Tools\Win\ffmpeg.exe" Condition="Exists('Tools\Win\ffmpeg.exe')">
-			<TargetPath>Tools\Win\ffmpeg.exe</TargetPath>
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-		</None>
-
 
 		<None Include="$(SolutionRoot)\Publish\Diagnostics\win-x64\itb-diagnostics.exe" Condition="Exists('$(SolutionRoot)\Publish\Diagnostics\win-x64\itb-diagnostics.exe')">
 			<TargetPath>Tools\itb-diagnostics.exe</TargetPath>
@@ -139,13 +132,6 @@
 			<TargetPath>MediaMTX/mediamtx</TargetPath>
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<CopyToPublishDirectory>Always</CopyToPublishDirectory>
-		</None>
-
-		<!-- 💡 העתקת כלי FFmpeg ו-FFprobe וכלי הדיאגנוסטיקה עבור שרת Linux -->
-		<None Include="Tools/Linux/ffmpeg" Condition="Exists('Tools/Linux/ffmpeg')">
-			<TargetPath>Tools/Linux/ffmpeg</TargetPath>
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
 		</None>
 
 

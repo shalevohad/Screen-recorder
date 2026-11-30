@@ -9,7 +9,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Contracts
 {
     /// <summary>
     /// Service contract for probing media container format, streams, codecs, and metadata tags in-process.
-    /// Eliminates reliance on external ffprobe.exe binaries across Core, Extractor, and ExtractorAdvanced.
+    /// Eliminates reliance on external process binaries across Core, Extractor, and ExtractorAdvanced.
     /// </summary>
     public interface IMediaProbeService
     {
