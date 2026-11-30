@@ -1025,7 +1025,9 @@ namespace ITB_SCREEN_RECORDER.AgentService
                 {
                     MachineName = Environment.MachineName,
                     OsVersion = Environment.OSVersion.ToString(),
-                    AgentVersion = typeof(AgentSupervisorService).Assembly.GetName().Version?.ToString(3) ?? "1.0.71",
+                    AgentVersion = typeof(AgentSupervisorService).Assembly.GetName().Version?.ToString(3)
+                        ?? typeof(ITB_SCREEN_RECORDER.Core.Configuration.AppConfig).Assembly.GetName().Version?.ToString(3)
+                        ?? "0.0.0",
                     RequestTimestampUtc = DateTime.UtcNow
                 };
 

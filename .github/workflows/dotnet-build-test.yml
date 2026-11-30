@@ -34,60 +34,10 @@ jobs:
     - name: Shutdown .NET Build Server (Prevent File Locking)
       run: dotnet build-server shutdown
 
-    - name: Download FFmpeg & MediaMTX for Windows (With Retry)
+    - name: Download MediaMTX for Windows
       if: startsWith(matrix.os, 'windows')
       shell: pwsh
       run: |
-        $ffmpegDestDirs = @(
-            "Tools/Win",
-            "ITB-SCREEN-RECORDER.AgentWorker",
-            "ITB-SCREEN-RECORDER.AgentWorker/Tools/Win",
-            "ITB-SCREEN-RECORDER.Server/Tools/Win",
-            "Features/Extractor/ITB-SCREEN-RECORDER.Features.Extractor/Tools/Win",
-            "Features/ExtractorAdvanced/ITB-SCREEN-RECORDER.Features.ExtractorAdvanced/Tools/Win",
-            "Features/Extractor/Tools/Win",
-            "Features/ExtractorAdvanced/Tools/Win"
-        )
-
-        foreach ($dir in $ffmpegDestDirs) {
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        }
-        
-        # 1. Download FFmpeg & FFprobe
-        $ffmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-        $zipPath = "ffmpeg.zip"
-        
-        $maxAttempts = 5
-        $attempt = 0
-        $success = $false
-
-        while ($attempt -lt $maxAttempts -and -not $success) {
-            $attempt++
-            Write-Host "Attempt $attempt of $maxAttempts to download FFmpeg..."
-            try {
-                Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath -ErrorAction Stop
-                $success = $true
-            } catch {
-                if ($attempt -lt $maxAttempts) { Start-Sleep -Seconds 10 }
-            }
-        }
-        if (-not $success) { throw "Failed to download FFmpeg." }
-
-        Expand-Archive -Path $zipPath -DestinationPath "ffmpeg_extracted" -Force
-        $ffmpegExe = Get-ChildItem -Path "ffmpeg_extracted" -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-        $ffprobeExe = Get-ChildItem -Path "ffmpeg_extracted" -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
-
-        if (-not $ffmpegExe -or -not $ffprobeExe) {
-            throw "FFmpeg or FFprobe executable not found in extracted archive."
-        }
-
-        foreach ($dir in $ffmpegDestDirs) {
-            Copy-Item $ffmpegExe.FullName -Destination "$dir\ffmpeg.exe" -Force
-            Copy-Item $ffprobeExe.FullName -Destination "$dir\ffprobe.exe" -Force
-            Write-Host "Copied FFmpeg and FFprobe to $dir"
-        }
-
-        # 2. Download MediaMTX for Windows
         Write-Host "Downloading MediaMTX for Windows..."
         $mediamtxUrl = "https://github.com/bluenviron/mediamtx/releases/download/v1.21.0/mediamtx_v1.21.0_windows_amd64.zip"
         $mediamtxZip = "mediamtx_win.zip"
@@ -106,45 +56,13 @@ jobs:
             Write-Host "Copied MediaMTX to $mDir"
         }
 
-    - name: Download FFmpeg & MediaMTX for Linux
+    - name: Download MediaMTX for Linux
       if: startsWith(matrix.os, 'ubuntu')
       run: |
-        TARGET_LINUX_DIRS=(
-          "Tools/Linux"
-          "ITB-SCREEN-RECORDER.AgentWorker"
-          "ITB-SCREEN-RECORDER.AgentWorker/Tools/Linux"
-          "ITB-SCREEN-RECORDER.Server/Tools/Linux"
-          "Features/Extractor/ITB-SCREEN-RECORDER.Features.Extractor/Tools/Linux"
-          "Features/ExtractorAdvanced/ITB-SCREEN-RECORDER.Features.ExtractorAdvanced/Tools/Linux"
-          "Features/Extractor/Tools/Linux"
-          "Features/ExtractorAdvanced/Tools/Linux"
-        )
-        
-        for dir in "${TARGET_LINUX_DIRS[@]}"; do
-          mkdir -p "$dir"
-        done
-
-        # 1. FFmpeg for Linux (pre-installed or via apt)
-        echo "Configuring FFmpeg & FFprobe for Linux..."
-        if ! which ffmpeg > /dev/null 2>&1 || ! which ffprobe > /dev/null 2>&1; then
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-        fi
-
-        FFMPEG_BIN=$(which ffmpeg)
-        FFPROBE_BIN=$(which ffprobe)
-
-        for dir in "${TARGET_LINUX_DIRS[@]}"; do
-          cp "$FFMPEG_BIN" "$dir/ffmpeg"
-          cp "$FFPROBE_BIN" "$dir/ffprobe"
-          chmod +x "$dir/ffmpeg" "$dir/ffprobe"
-          echo "Copied FFmpeg and FFprobe to $dir"
-        done
-
-        # 2. Download MediaMTX for Linux
         echo "Downloading MediaMTX for Linux..."
         curl -L https://github.com/bluenviron/mediamtx/releases/download/v1.21.0/mediamtx_v1.21.0_linux_amd64.tar.gz -o mediamtx_linux.tar.gz
         tar -xzf mediamtx_linux.tar.gz mediamtx
-        
+
         MTX_LINUX_DIRS=(
           "Tools/Linux"
           "ITB-SCREEN-RECORDER.Server/MediaMTX"
@@ -157,7 +75,7 @@ jobs:
           echo "Copied MediaMTX to $mdir"
         done
 
-        echo "FFmpeg, FFprobe and MediaMTX placed successfully for Linux."
+        echo "MediaMTX placed successfully for Linux."
 
     - name: Restore NuGet dependencies
       run: dotnet restore ITB-Screen-Recorder.sln

@@ -5,11 +5,16 @@
 		<Platforms>x64</Platforms>
 		<!-- Solution root path anchor -->
 		<SolutionRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\..\..\..'))</SolutionRoot>
+	</PropertyGroup>
+
+	<Import Project="$(SolutionRoot)\Version.props" Condition="'$(SystemVersion)' == '' and Exists('$(SolutionRoot)\Version.props')" />
+
+	<PropertyGroup>
 		<!-- Normalize version to 3 segments (Major.Minor.Build) -->
 		<RawVersion Condition="'$(ProductVersion)' != ''">$(ProductVersion)</RawVersion>
-		<RawVersion Condition="'$(RawVersion)' == '' and '$(Version)' != ''">$(Version)</RawVersion>
-		<RawVersion Condition="'$(RawVersion)' == ''">1.0.71</RawVersion>
-		<Version>$([System.Text.RegularExpressions.Regex]::Match($(RawVersion), '^\d+\.\d+\.\d+').Value)</Version>
+		<RawVersion Condition="'$(RawVersion)' == '' and '$(Version)' != '' and '$(Version)' != '1.0.0'">$(Version)</RawVersion>
+		<RawVersion Condition="'$(RawVersion)' == ''">$(SystemVersion)</RawVersion>
+		<Version>$([System.Text.RegularExpressions.Regex]::Match('$(RawVersion)', '^\d+\.\d+\.\d+').Value)</Version>
 		<Version Condition="'$(Version)' == ''">$(RawVersion)</Version>
 		<OutputName>ITB-ScreenRecorder-Server-Setup-$(Version)</OutputName>
 		<StagingRoot Condition="'$(StagingRoot)' == ''">$(SolutionRoot)\Publish\Staging</StagingRoot>
@@ -43,11 +48,11 @@
 		<MakeDir Directories="$(ServerStaging)" />
 		<MakeDir Directories="$(FeaturesStaging)" />
 		<MakeDir Directories="$(IntermediateOutputPath)" />
-		<Exec Command="dotnet publish &quot;$(SolutionRoot)\ITB-SCREEN-RECORDER.Server\ITB-SCREEN-RECORDER.Server.csproj&quot; -c $(Configuration) -r win-x64 --self-contained true -o &quot;$(ServerStaging)&quot;" />
-		<Exec Command="dotnet publish &quot;$(SolutionRoot)\Tools\ITB-SCREEN-RECORDER.Diagnostics\ITB-SCREEN-RECORDER.Diagnostics.csproj&quot; -c $(Configuration) -r win-x64 --self-contained true -p:PublishSingleFile=true -o &quot;$(ServerStaging)\Tools&quot;" />
+		<Exec Command="dotnet publish &quot;$(SolutionRoot)\ITB-SCREEN-RECORDER.Server\ITB-SCREEN-RECORDER.Server.csproj&quot; -c $(Configuration) -r win-x64 --self-contained true -p:Version=$(Version) -p:AppendRuntimeIdentifierToOutputPath=true -o &quot;$(ServerStaging)&quot;" />
+		<Exec Command="dotnet publish &quot;$(SolutionRoot)\Tools\ITB-SCREEN-RECORDER.Diagnostics\ITB-SCREEN-RECORDER.Diagnostics.csproj&quot; -c $(Configuration) -r win-x64 --self-contained true -p:PublishSingleFile=true -p:Version=$(Version) -p:AppendRuntimeIdentifierToOutputPath=true -o &quot;$(ServerStaging)\Tools&quot;" />
 		<!-- סניטציה: מחיקת קבצי פיתוח שהסתננו לפלט השרת -->
 		<RemoveDir Directories="$(ServerStaging)\Features" ContinueOnError="true" />
-		<Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\PublishFeatures.ps1&quot; -FeaturesRoot &quot;$(SolutionRoot)\Features&quot; -StagingDir &quot;$(FeaturesStaging)&quot; -Configuration &quot;$(Configuration)&quot;" />
+		<Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\PublishFeatures.ps1&quot; -FeaturesRoot &quot;$(SolutionRoot)\Features&quot; -StagingDir &quot;$(FeaturesStaging)&quot; -Configuration &quot;$(Configuration)&quot; -Version &quot;$(Version)&quot;" />
 		<ItemGroup>
 			<StrayCoreFiles Include="$(FeaturesStaging)\**\ITB-SCREEN-RECORDER.Core.*" />
 		</ItemGroup>

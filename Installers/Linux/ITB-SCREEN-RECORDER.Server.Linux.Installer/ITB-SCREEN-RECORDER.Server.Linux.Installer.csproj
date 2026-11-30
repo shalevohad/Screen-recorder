@@ -2,7 +2,7 @@
 	<PropertyGroup>
 		<TargetFramework>net8.0</TargetFramework>
 		<OutputType>Library</OutputType>
-		<Version Condition="'$(Version)' == ''">1.0.71</Version>
+		<Version Condition="'$(Version)' == ''">$(SystemVersion)</Version>
 		<SolutionRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../../..'))</SolutionRoot>
 		<LinuxRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/..'))</LinuxRoot>
 
@@ -24,7 +24,7 @@
 		<None Include="SelectLinuxFeatures.ps1" />
 	</ItemGroup>
 
-	<Target Name="BuildLinuxServerPackage" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+	<Target Name="BuildLinuxServerPackage" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' and ($([MSBuild]::IsOSPlatform('Linux')) or '$(BuildLinuxInstaller)' == 'true')">
 		<Message Importance="high" Text="=== [1/5] Preparing Clean Server Staging ===" />
 		<RemoveDir Directories="$(StagingDir)" ContinueOnError="true" />
 		<MakeDir Directories="$(StagingDir)/server" />
@@ -32,12 +32,12 @@
 		<MakeDir Directories="$(FinalOutputDir)" />
 
 		<Message Importance="high" Text="=== [2/5] Publishing Central Server &amp; Diagnostics Tool (linux-x64) ===" />
-		<Exec Command="dotnet publish &quot;$(SolutionRoot)/ITB-SCREEN-RECORDER.Server/ITB-SCREEN-RECORDER.Server.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -o &quot;$(StagingDir)/server&quot;" />
-		<Exec Command="dotnet publish &quot;$(SolutionRoot)/Tools/ITB-SCREEN-RECORDER.Diagnostics/ITB-SCREEN-RECORDER.Diagnostics.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -p:PublishSingleFile=true -o &quot;$(StagingDir)/server/Tools&quot;" />
+		<Exec Command="dotnet publish &quot;$(SolutionRoot)/ITB-SCREEN-RECORDER.Server/ITB-SCREEN-RECORDER.Server.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -p:Version=$(Version) -p:AppendRuntimeIdentifierToOutputPath=true -o &quot;$(StagingDir)/server&quot;" />
+		<Exec Command="dotnet publish &quot;$(SolutionRoot)/Tools/ITB-SCREEN-RECORDER.Diagnostics/ITB-SCREEN-RECORDER.Diagnostics.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:Version=$(Version) -p:AppendRuntimeIdentifierToOutputPath=true -o &quot;$(StagingDir)/server/Tools&quot;" />
 		<RemoveDir Directories="$(StagingDir)/server/Features" ContinueOnError="true" />
 
 		<Message Importance="high" Text="=== [3/5] Publishing All Discovered Modular Features (linux-x64) ===" />
-		<Exec Command="$(PowerShellCmd) -NoProfile -ExecutionPolicy Bypass -Command &quot;&amp; '$(SolutionRoot)/Installers/Windows/ITB-SCREEN-RECORDER.Server.Installer/PublishFeatures.ps1' -FeaturesRoot '$(SolutionRoot)/Features' -StagingDir '$(StagingDir)/features' -Configuration '$(Configuration)' -Runtime 'linux-x64'&quot;" />
+		<Exec Command="$(PowerShellCmd) -NoProfile -ExecutionPolicy Bypass -Command &quot;&amp; '$(SolutionRoot)/Installers/Windows/ITB-SCREEN-RECORDER.Server.Installer/PublishFeatures.ps1' -FeaturesRoot '$(SolutionRoot)/Features' -StagingDir '$(StagingDir)/features' -Configuration '$(Configuration)' -Runtime 'linux-x64' -Version '$(Version)'&quot;" />
 
 		<Message Importance="high" Text="=== [4/5] Launching Interactive Linux Feature Selection Engine (Stealth Mode) ===" />
 		<Exec Command="$(PowerShellCmd) $(PowerShellSta)-NoProfile -ExecutionPolicy Bypass -Command &quot;&amp; '$(MSBuildProjectDirectory)/SelectLinuxFeatures.ps1' -FeaturesDir '$(StagingDir)/features'&quot;" Condition="Exists('$(MSBuildProjectDirectory)/SelectLinuxFeatures.ps1')" />

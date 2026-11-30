@@ -128,7 +128,7 @@
 
 	<!-- התאמות ייעודיות ל-Linux -->
 	<ItemGroup Condition="'$(RuntimeIdentifier)' != '' And $(RuntimeIdentifier.StartsWith('linux'))">
-		<None Include="Tools/Linux/mediamtx">
+		<None Include="Tools/Linux/mediamtx" Condition="Exists('Tools/Linux/mediamtx')">
 			<TargetPath>MediaMTX/mediamtx</TargetPath>
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
 			<CopyToPublishDirectory>Always</CopyToPublishDirectory>
@@ -183,7 +183,8 @@
 	</Target>
 
 	<Target Name="CompileFrontend" BeforeTargets="Build" Condition="Exists('ClientApp/package.json')">
-		<Message Importance="high" Text="[ITB SCREEN RECORDER BUILD] Installing dependencies, auditing security, linting, testing, and building ClientApp..." />
+		<Message Importance="high" Text="[ITB SCREEN RECORDER BUILD] Syncing version $(Version), auditing security, linting, testing, and building ClientApp..." />
+		<Exec Command="node &quot;$(SolutionRoot)Tools/sync-version.mjs&quot; &quot;$(Version)&quot;" Condition="Exists('$(SolutionRoot)Tools/sync-version.mjs')" />
 		<Exec Command="npm install" WorkingDirectory="ClientApp" Condition="!Exists('ClientApp/node_modules')" />
 		<Exec Command="npm audit --audit-level=critical" WorkingDirectory="ClientApp" />
 		<Exec Command="npm run lint" WorkingDirectory="ClientApp" />
@@ -203,7 +204,7 @@
 
 	<Target Name="BuildFeatureModules" BeforeTargets="BeforeBuild" Condition="'@(FeatureProjects)' != ''">
 		<Message Importance="high" Text="[ITB BUILD] Compiling internal Feature modules ($(Configuration))..." />
-       <MSBuild Projects="@(FeatureProjects)" Targets="Build" Properties="Configuration=$(Configuration)" BuildInParallel="false" />
+       <MSBuild Projects="@(FeatureProjects)" Targets="Build" Properties="Configuration=$(Configuration);Version=$(Version);SystemVersion=$(SystemVersion)" BuildInParallel="false" />
 	</Target>
 
 	<Target Name="StageFeaturesToOutput" AfterTargets="Build" Inputs="@(FeatureProjects)" Outputs="%(Identity).Dummy" Condition="'@(FeatureProjects)' != ''">

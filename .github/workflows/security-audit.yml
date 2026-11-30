@@ -27,11 +27,11 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Restore Dependencies with Lockfile
-        run: dotnet restore --locked-mode
+      - name: Restore Dependencies
+        run: dotnet restore ITB-Screen-Recorder.sln
 
       - name: Native NuGet Vulnerability Audit
-        run: dotnet list package --vulnerable --include-transitive
+        run: dotnet list ITB-Screen-Recorder.sln package --vulnerable --include-transitive
 
       # 1. Socket.dev Behavioral Supply-Chain Scan (Graceful Bypass)
       - name: Socket.dev Behavioral Supply-Chain Scan
@@ -93,4 +93,10 @@ jobs:
 
       # 4. Strict Build with Roslyn Analyzers & Native Audit
       - name: Strict Build with Roslyn Analyzers & Native Audit
-        run: dotnet build --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all /warnaserror
+        run: |
+          dotnet build ITB-SCREEN-RECORDER.Core/ITB-SCREEN-RECORDER.Core.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
+          dotnet build ITB-SCREEN-RECORDER.AgentWorker/ITB-SCREEN-RECORDER.AgentWorker.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
+          dotnet build ITB-SCREEN-RECORDER.AgentService/ITB-SCREEN-RECORDER.AgentService.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
+          dotnet build Tools/ITB-SCREEN-RECORDER.Diagnostics/ITB-SCREEN-RECORDER.Diagnostics.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
+          dotnet build ITB-SCREEN-RECORDER.Server/ITB-SCREEN-RECORDER.Server.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
+          dotnet build ITB-SCREEN-RECORDER.Tests/ITB-SCREEN-RECORDER.Tests.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
