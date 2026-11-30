@@ -1,7 +1,7 @@
 <Project>
   <PropertyGroup>
     <!-- Single Source of Truth for ITB-SCREEN-RECORDER System Version -->
-    <SystemVersion Condition="'$(SystemVersion)' == ''">1.0.71</SystemVersion>
+    <SystemVersion Condition="'$(SystemVersion)' == ''">1.0.72</SystemVersion>
     <Version Condition="'$(Version)' == '' or '$(Version)' == '1.0.0'">$(SystemVersion)</Version>
     <PackageVersion>$(Version)</PackageVersion>
     <InformationalVersion>$(Version)</InformationalVersion>

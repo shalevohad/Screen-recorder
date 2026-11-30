@@ -3652,8 +3652,6 @@ The method `normalizeLayers` recalculates and commits the new sequential ranks (
 
 ---
 
-*End of System Book — ITB-SCREEN-RECORDER Architecture Team*
-
 
 ## 61. High-Density Canvas Video Streaming Optimization, Hardware Decoder Governance & Constrained VBR Architecture (2026-11-05)
 
@@ -5679,6 +5677,28 @@ To eliminate all remaining external `ffmpeg.exe` / `ffprobe.exe` binary discover
 2. **AppSec & V&V Verification (`NativeOnlyMediaPipelineTests`)**:
    - Zero `ProcessStartInfo` references remain in production `Extractor`, `ExtractorAdvanced`, or `Core/Media` pipelines (only OS daemon/GPU/certificate utilities such as `MediaMtxSupervisorWorker`, `AgentSupervisorService`, and `nvidia-smi` telemetry remain).
    - Verified 100% pass across all `.NET` tests (including `DiscreteAudioExportEndToEndTests` and `NativeOnlyMediaPipelineTests`) and all `ExtractorAdvanced/Client` Node tests.
+
+---
+
+## 83. Centralized System Version Governance (`Version.props`) & Release `v1.0.72` (2026-11-30)
+
+### 83.1 Single Source of Truth Architecture
+1. **`Version.props` & `Directory.Build.props`**:
+   - Root [`Version.props`](Version.props) defines `<SystemVersion>`, `<Version>`, `<PackageVersion>`, `<InformationalVersion>`, `<AssemblyVersion>`, and `<FileVersion>` in one authoritative MSBuild properties file.
+   - [`Directory.Build.props`](Directory.Build.props) imports `Version.props` automatically for every `.csproj` and `.wixproj` in the solution (including Core, Server, AgentService, AgentWorker, Diagnostics, Extractor, ExtractorAdvanced, Tests, Windows WiX MSIs, and Linux `.run` installers).
+   - Removed all hardcoded per-project version literals (such as `<Version>1.0.71</Version>` in `Tools/ITB-SCREEN-RECORDER.Diagnostics` and fallback strings in `AgentSupervisorService`).
+2. **Automated Frontend & Feature Manifest Synchronization (`Tools/sync-version.mjs`)**:
+   - Invoked automatically before Vite frontend builds in `Server.csproj`, `Extractor.csproj`, and `ExtractorAdvanced.csproj`.
+   - Synchronizes `"version"` across all `ClientApp`, `Extractor`, and `ExtractorAdvanced` `package.json`, `package-lock.json`, and `feature.json` manifests directly from `<SystemVersion>` in `Version.props`.
+   - Automated alignment verification is enforced by `VersionPropsAlignmentTests` in `ITB-SCREEN-RECORDER.Tests`.
+
+### 83.2 Release `v1.0.72` & CI/CD Hardening
+1. **Cross-Platform Packaging & Solution Dependency Determinism**:
+   - Gated Linux `.run` installer packaging targets (`Agent.Linux.Installer.csproj`, `Server.Linux.Installer.csproj`) to Linux runners (or explicit `-p:BuildLinuxInstaller=true`) and enforced `-p:AppendRuntimeIdentifierToOutputPath=true` in cross-RID `dotnet publish` invocations so Linux publishes never overwrite Windows `net8.0` assemblies.
+   - Added solution project dependencies in `ITB-Screen-Recorder.sln` and aligned MSBuild property propagation in `Server.csproj` to prevent parallel `rpswa.dswa.cache.json` and `Core.dll` file locks.
+   - Hardened `.github/workflows/` (`pr-validation.yml`, `security-audit.yml`, `dotnet-build-test.yml`, `release.yml`) to use the native in-process FFmpeg pipeline (removing external `ffmpeg`/`ffprobe` downloads), validate `.wixproj` packages natively, and invoke the official `SocketDev/action@v1`.
+2. **Release `v1.0.72`**:
+   - Bumped `<SystemVersion>` in `Version.props` to `1.0.72`, synchronized all 8 JSON manifests, verified all .NET and Node suites, and released tag `v1.0.72`.
 
 ---
 
