@@ -204,7 +204,7 @@
 
 	<Target Name="BuildFeatureModules" BeforeTargets="BeforeBuild" Condition="'@(FeatureProjects)' != ''">
 		<Message Importance="high" Text="[ITB BUILD] Compiling internal Feature modules ($(Configuration))..." />
-       <MSBuild Projects="@(FeatureProjects)" Targets="Build" Properties="Configuration=$(Configuration);Version=$(Version);SystemVersion=$(SystemVersion)" BuildInParallel="false" />
+       <MSBuild Projects="@(FeatureProjects)" Targets="Build" Properties="Configuration=$(Configuration)" BuildInParallel="false" />
 	</Target>
 
 	<Target Name="StageFeaturesToOutput" AfterTargets="Build" Inputs="@(FeatureProjects)" Outputs="%(Identity).Dummy" Condition="'@(FeatureProjects)' != ''">

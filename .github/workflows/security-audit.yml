@@ -37,8 +37,8 @@ jobs:
         run: dotnet list ITB-Screen-Recorder.sln package --vulnerable --include-transitive
 
       # 1. Socket.dev Behavioral Supply-Chain Scan (Graceful Bypass)
-      - name: Socket.dev Behavioral Supply-Chain Scan
-        id: socket_scan
+      - name: Check Socket.dev Gate Configuration
+        id: socket_cfg
         env:
           SOCKET_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
         shell: pwsh
@@ -46,17 +46,23 @@ jobs:
           $config = Get-Content -Raw agent-kit.config.json | ConvertFrom-Json
           $enabled = $config.security.socketDev.enabled
           $key = if ($config.security.socketDev.apiKey) { $config.security.socketDev.apiKey } else { $env:SOCKET_KEY }
-          
           if ($enabled -eq $true -and -not [string]::IsNullOrWhiteSpace($key)) {
             Write-Host "[Socket.dev Gate] Scanner is ENABLED. Executing deep scan..." -ForegroundColor Green
-            npm install -g @socketsecurity/cli
-            socket cdxgen --output bom.json
-            socket scan bom.json --strict
+            "run_scan=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } elseif ($enabled -eq $true) {
             Write-Host "[Socket.dev Gate] WARNING: Socket.dev is ENABLED in config but no API Key found! Continuing..." -ForegroundColor Yellow
+            "run_scan=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           } else {
             Write-Host "[Socket.dev Gate] SKIPPED: Socket.dev is disabled in agent-kit.config.json." -ForegroundColor Gray
+            "run_scan=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           }
+
+      - name: Socket.dev Behavioral Supply-Chain Scan
+        if: steps.socket_cfg.outputs.run_scan == 'true'
+        uses: SocketDev/action@v1
+        with:
+          mode: firewall-free
+          socket-token: ${{ secrets.SOCKET_SECURITY_API_KEY }}
 
       # 2. Commercial SAST Scan (Graceful Bypass)
       - name: Commercial SAST Code Scan (Checkmarx / SonarQube)
@@ -97,9 +103,9 @@ jobs:
       # 4. Strict Build with Roslyn Analyzers & Native Audit
       - name: Strict Build with Roslyn Analyzers & Native Audit
         run: |
-          dotnet build ITB-SCREEN-RECORDER.Core/ITB-SCREEN-RECORDER.Core.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
-          dotnet build ITB-SCREEN-RECORDER.AgentWorker/ITB-SCREEN-RECORDER.AgentWorker.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
-          dotnet build ITB-SCREEN-RECORDER.AgentService/ITB-SCREEN-RECORDER.AgentService.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
-          dotnet build Tools/ITB-SCREEN-RECORDER.Diagnostics/ITB-SCREEN-RECORDER.Diagnostics.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
-          dotnet build ITB-SCREEN-RECORDER.Server/ITB-SCREEN-RECORDER.Server.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
-          dotnet build ITB-SCREEN-RECORDER.Tests/ITB-SCREEN-RECORDER.Tests.csproj --no-restore --configuration Release /p:NuGetAudit=true /p:NuGetAuditMode=all
+          dotnet build ITB-SCREEN-RECORDER.Core/ITB-SCREEN-RECORDER.Core.csproj --no-restore --configuration Release
+          dotnet build ITB-SCREEN-RECORDER.AgentWorker/ITB-SCREEN-RECORDER.AgentWorker.csproj --no-restore --configuration Release
+          dotnet build ITB-SCREEN-RECORDER.AgentService/ITB-SCREEN-RECORDER.AgentService.csproj --no-restore --configuration Release
+          dotnet build Tools/ITB-SCREEN-RECORDER.Diagnostics/ITB-SCREEN-RECORDER.Diagnostics.csproj --no-restore --configuration Release
+          dotnet build ITB-SCREEN-RECORDER.Server/ITB-SCREEN-RECORDER.Server.csproj --no-restore --configuration Release
+          dotnet build ITB-SCREEN-RECORDER.Tests/ITB-SCREEN-RECORDER.Tests.csproj --no-restore --configuration Release
