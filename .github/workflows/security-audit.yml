@@ -28,7 +28,10 @@ jobs:
           node-version: '20'
 
       - name: Restore Dependencies
-        run: dotnet restore ITB-Screen-Recorder.sln
+        run: |
+          dotnet restore ITB-Screen-Recorder.sln
+          dotnet restore Installers/Windows/ITB-SCREEN-RECORDER.Server.Installer/ITB-SCREEN-RECORDER.Server.Installer.wixproj
+          dotnet restore Installers/Windows/ITB-SCREEN-RECORDER.Installer/ITB-SCREEN-RECORDER.Installer.wixproj
 
       - name: Native NuGet Vulnerability Audit
         run: dotnet list ITB-Screen-Recorder.sln package --vulnerable --include-transitive
