@@ -231,7 +231,7 @@ jobs:
         draft: false
         prerelease: false
         files: |
-          all-artifacts/*.msi
-          all-artifacts/*.run
+          all-artifacts/**/*.msi
+          all-artifacts/**/*.run
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
