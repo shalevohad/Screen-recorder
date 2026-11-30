@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
 		<TargetFramework>net8.0</TargetFramework>
@@ -33,13 +33,14 @@
 
 	<!-- קימפול ה-Widget בכל Build -->
 	<Target Name="CompileExtractorFrontend" BeforeTargets="Build" Condition="Exists('Client\package.json')">
-		<Message Importance="high" Text="[ITB EXTRACTOR PLUGIN] Auditing security and building Client Widget..." />
+		<Message Importance="high" Text="[ITB EXTRACTOR PLUGIN] Syncing version $(Version), auditing security and building Client Widget..." />
+		<Exec Command="node &quot;$(SolutionRoot)Tools/sync-version.mjs&quot; &quot;$(Version)&quot;" Condition="Exists('$(SolutionRoot)Tools/sync-version.mjs')" />
 		<Exec Command="npm install" WorkingDirectory="Client" Condition="!Exists('Client\node_modules')" />
 		<Exec Command="npm audit --audit-level=critical" WorkingDirectory="Client" />
 		<Exec Command="npm run build" WorkingDirectory="Client" ContinueOnError="false" />
 	</Target>
 
-	<!-- הכללת תוצרי ה-Web, ה-Bin והמניפסט בפלט ה-Build וה-Publish -->
+  <!-- הכללת תוצרי ה-Web והמניפסט בפלט ה-Build וה-Publish -->
 	<ItemGroup>
 		<None Update="wwwroot\**">
 			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

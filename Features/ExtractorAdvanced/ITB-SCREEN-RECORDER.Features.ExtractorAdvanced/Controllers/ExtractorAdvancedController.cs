@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.IO.Pipelines;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,8 +17,10 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ITB_SCREEN_RECORDER.Core.Configuration;
 using ITB_SCREEN_RECORDER.Core.Contracts.Keystroke;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
 using ITB_SCREEN_RECORDER.Core.Contracts.Network;
 using ITB_SCREEN_RECORDER.Core.Contracts.Topology;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
 using ITB_SCREEN_RECORDER.Features.Extractor.Services;
 using ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Models;
@@ -1124,100 +1127,39 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Controllers
                 double seekOffsetSec = Math.Max(0, (rangeStartUtc - targetChunk.StartUtc).TotalSeconds);
                 double chunkDurationSec = Math.Max(1.0, (targetChunk.EndUtc - rangeStartUtc).TotalSeconds);
 
-                string normalizedPath = targetChunk.FullPath.Replace('\\', '/');
-                string ffmpegPath = _advancedExtractorService.ResolveFfmpegBinary();
-
                 Response.ContentType = "video/mp4";
                 Response.Headers.Append("X-Content-Type-Options", "nosniff");
                 Response.Headers.Append("Cache-Control", "no-cache, no-store, must-revalidate");
 
-                string codecArgs;
                 bool isNativeSpeed = Math.Abs(safeSpeed - 1.0) < 0.05;
-
-                if (isNativeSpeed)
-                {
-                    // 1x Playback speed: zero-CPU direct stream copy for unlimited multi-screen scalability (Rule 8)
-                    codecArgs = "-c copy -avoid_negative_ts make_zero -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1";
-                }
-                else
-                {
-                    string optimalEncoder = _advancedExtractorService.GetOptimalVideoEncoderArgs(zeroLatency: true);
-                    var filterParts = new List<string>();
-
-                    if (maxHeight.HasValue && maxHeight.Value > 0 && maxHeight.Value < 1080)
-                    {
-                        int targetH = Math.Clamp(maxHeight.Value, 240, 720);
-                        targetH -= (targetH % 2);
-                        filterParts.Add($"scale=-2:{targetH}:flags=bilinear");
-                    }
-
-                    double ptsScale = 1.0 / safeSpeed;
-                    string ptsScaleStr = ptsScale.ToString("0.000", CultureInfo.InvariantCulture);
-                    int step = (int)Math.Round(safeSpeed);
-                    if (step > 1)
-                    {
-                        filterParts.Add($"framestep={step}");
-                    }
-                    filterParts.Add($"setpts={ptsScaleStr}*PTS");
-
-                    string vfFilter = string.Join(",", filterParts);
-                    codecArgs = $"-vf \"{vfFilter}\" -an {optimalEncoder} -threads 2 -avoid_negative_ts make_zero -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 pipe:1";
-                }
-
-                // Minimal probe buffers, multi-threading bound, and fast seeking for zero-latency playback startup
-                string arguments = $"-nostdin -loglevel error -noautorotate -fflags +nobuffer+fastseek -probesize 131072 -analyzeduration 500000 " +
-                                   $"-ss {seekOffsetSec.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                   $"-i \"{normalizedPath}\" -t {chunkDurationSec.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                   $"{codecArgs}";
-
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = arguments,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var process = new Process { StartInfo = startInfo };
-                using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                IMediaCompositionEngine pipeline = new FfmpegInProcessPipeline();
+                var pipe = new Pipe();
 
                 try
                 {
-                    process.Start();
-                    var stderrTask = process.StandardError.ReadToEndAsync(ct);
-
-                    byte[] buffer = new byte[131072];
-                    int bytesRead;
-                    var stdout = process.StandardOutput.BaseStream;
-                    long totalBytesSent = 0;
-
-                    using var reg = linkedCts.Token.Register(() =>
+                    Task produceTask = Task.Run(async () =>
                     {
                         try
                         {
-                            if (!process.HasExited) process.Kill(true);
+                            using var writerStream = pipe.Writer.AsStream();
+                            if (isNativeSpeed)
+                            {
+                                await pipeline.RemuxToStreamAsync(targetChunk.FullPath, seekOffsetSec, chunkDurationSec, writerStream, ct).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await pipeline.TranscodeToStreamAsync(targetChunk.FullPath, seekOffsetSec, chunkDurationSec, safeSpeed, maxHeight, "libx264", writerStream, ct).ConfigureAwait(false);
+                            }
                         }
-                        catch { }
-                    });
-
-                    while ((bytesRead = await stdout.ReadAsync(buffer, 0, buffer.Length, linkedCts.Token)) > 0)
-                    {
-                        await Response.Body.WriteAsync(buffer.AsMemory(0, bytesRead), ct);
-                        totalBytesSent += bytesRead;
-                        // Flush initial moov/ftyp segment (<= 256KB) for immediate browser playback start, and smooth periodic flushing
-                        if (totalBytesSent <= 262144 || (totalBytesSent % 524288 < bytesRead))
+                        finally
                         {
-                            await Response.Body.FlushAsync(ct);
+                            await pipe.Writer.CompleteAsync().ConfigureAwait(false);
                         }
-                    }
+                    }, ct);
 
-                    if (process.HasExited && process.ExitCode != 0)
-                    {
-                        string err = await stderrTask;
-                        _logger.LogWarning("[Stream:FFmpeg] Process exited with code {Code}: {Err}", process.ExitCode, err);
-                    }
+                    await pipe.Reader.CopyToAsync(Response.Body, ct).ConfigureAwait(false);
+                    await Response.Body.FlushAsync(ct).ConfigureAwait(false);
+                    await produceTask.ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -1225,23 +1167,17 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Controllers
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "[Stream:Error] Stream error for host {Host}", hostname);
-                }
-                finally
-                {
-                    try
-                    {
-                        if (!process.HasExited) process.Kill(true);
-                    }
-                    catch { }
+                    _logger.LogWarning(ex, "[Stream:Error] Native stream error for host {Host}", hostname);
                 }
             }
             finally
             {
                 _activeStreamThrottle.Release();
             }
-        }
-
+        }
+
+
+
         [HttpGet("spritesheet")]
         public async Task<IActionResult> GetSpritesheet(
             [FromQuery] string hostname,

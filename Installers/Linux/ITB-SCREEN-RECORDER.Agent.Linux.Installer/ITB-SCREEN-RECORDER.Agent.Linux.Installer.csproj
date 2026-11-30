@@ -2,7 +2,7 @@
 	<PropertyGroup>
 		<TargetFramework>net8.0</TargetFramework>
 		<OutputType>Library</OutputType>
-		<Version Condition="'$(Version)' == ''">1.0.71</Version>
+		<Version Condition="'$(Version)' == ''">$(SystemVersion)</Version>
 		<SolutionRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/../../..'))</SolutionRoot>
 		<LinuxRoot>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)/..'))</LinuxRoot>
 
@@ -21,7 +21,7 @@
 		<None Include="itb-agent.service" />
 	</ItemGroup>
 
-	<Target Name="BuildLinuxAgentPackage" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+	<Target Name="BuildLinuxAgentPackage" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' and ($([MSBuild]::IsOSPlatform('Linux')) or '$(BuildLinuxInstaller)' == 'true')">
 		<Message Importance="high" Text="=== [1/4] Preparing Clean Agent Staging ===" />
 		<RemoveDir Directories="$(StagingDir)" ContinueOnError="true" />
 		<MakeDir Directories="$(StagingDir)/service" />
@@ -29,8 +29,8 @@
 		<MakeDir Directories="$(FinalOutputDir)" />
 
 		<Message Importance="high" Text="=== [2/4] Publishing AgentService &amp; AgentWorker (linux-x64) ===" />
-		<Exec Command="dotnet publish &quot;$(SolutionRoot)/ITB-SCREEN-RECORDER.AgentService/ITB-SCREEN-RECORDER.AgentService.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -o &quot;$(StagingDir)/service&quot;" />
-		<Exec Command="dotnet publish &quot;$(SolutionRoot)/ITB-SCREEN-RECORDER.AgentWorker/ITB-SCREEN-RECORDER.AgentWorker.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -o &quot;$(StagingDir)/worker&quot;" />
+		<Exec Command="dotnet publish &quot;$(SolutionRoot)/ITB-SCREEN-RECORDER.AgentService/ITB-SCREEN-RECORDER.AgentService.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -p:Version=$(Version) -p:AppendRuntimeIdentifierToOutputPath=true -o &quot;$(StagingDir)/service&quot;" />
+		<Exec Command="dotnet publish &quot;$(SolutionRoot)/ITB-SCREEN-RECORDER.AgentWorker/ITB-SCREEN-RECORDER.AgentWorker.csproj&quot; -c $(Configuration) -r linux-x64 --self-contained true -p:Version=$(Version) -p:AppendRuntimeIdentifierToOutputPath=true -o &quot;$(StagingDir)/worker&quot;" />
 
 		<Message Importance="high" Text="=== [3/4] Staging Setup Scripts ===" />
 		<Copy SourceFiles="setup.sh" DestinationFolder="$(StagingDir)" />

@@ -1,7 +1,7 @@
 namespace ITB_SCREEN_RECORDER.Features.Extractor.Models
 {
     /// <summary>
-    /// Configuration options for the video extractor engine, paths, and FFmpeg concurrency limits.
+    /// Configuration options for the video extractor engine and concurrency limits.
     /// </summary>
     public class ExtractorOptions
     {
@@ -13,13 +13,14 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Models
         public string ExportPath { get; set; } = @"C:\ProgramData\ITB-SCREEN-RECORDER\Exports";
 
         /// <summary>
-        /// Explicit path to the FFmpeg binary (optional; defaults to system PATH or application directory).
-        /// </summary>
-        public string? FfmpegPath { get; set; } = string.Empty;
-
-        /// <summary>
-        /// Maximum number of concurrent FFmpeg worker processes allowed for cutting and export operations.
+        /// Maximum number of concurrent native media operations allowed for cutting and export operations.
         /// </summary>
         public int MaxConcurrentFfmpegProcesses { get; set; } = 4;
+
+        public int MaxConcurrentMediaOperations
+        {
+            get => MaxConcurrentFfmpegProcesses;
+            set => MaxConcurrentFfmpegProcesses = value;
+        }
     }
 }

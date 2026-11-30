@@ -12,6 +12,10 @@
 | WP ID | SRS Ref | WP Description | Base Ref | Target Branch | Assigned Agent | Status | Active Branch |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **WP-100** | SRS-GEN-001 | Baseline As-Is Discovery & Rules Ingestion | `master` | `arch/wp-100-baseline` | `@BaselineAuditor` | ✅ Completed | `master` |
+| **WP-101** | SRS-MED-001 | In-Process Media Pipeline & Zero-Binary Migration (NuGet FFmpeg, ManagedMp4Probe, In-Process Audio Decoder, Eliminating external media binaries, Chrome GPU/CPU priority invariant) | `master` | `feature/ffmpeg-nuget` | `@SoftwareEngineer` | ✅ Superseded by WP-104 | `feature/ffmpeg-nuget` |
+| **WP-102** | SRS-PKG-001 | Installer License Cleansing & Proprietary EULA Transition (Removal of FFmpeg GPL licenses/disclaimers, retention of MediaMTX MIT) | `feature/ffmpeg-nuget` | `feature/ffmpeg-nuget` | `@CM_Specialist` | ✅ Completed | `feature/ffmpeg-nuget` |
+| **WP-103** | SRS-ARC-001 | Core Domain Architecture Restructuring & Legacy Shims (`Contracts/<Domain>`, `Data/<System>`, `Diagnostics/<System>`, `Infrastructure/<System>`, `Security/<System>`) | `feature/ffmpeg-nuget` | `feature/ffmpeg-nuget` | `@SystemArchitect` | ✅ Completed | `feature/ffmpeg-nuget` |
+| **WP-104** | SRS-MED-002 | Native-only FFmpeg pipeline completion: remove all executable path discovery and media subprocess adapters; migrate advanced extraction/export/playback to Core native contracts | `feature/ffmpeg-nuget` | `feature/ffmpeg-nuget` | `@ProjectLead` / federation | ✅ Completed | `feature/ffmpeg-nuget` |
 
 ---
 

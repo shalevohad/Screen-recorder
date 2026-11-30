@@ -10,6 +10,8 @@ using ITB_SCREEN_RECORDER.AgentWorker.Providers.Video;
 using ITB_SCREEN_RECORDER.Core.Common;
 using ITB_SCREEN_RECORDER.Core.Configuration;
 using ITB_SCREEN_RECORDER.Core.Contracts.Topology;
+using ITB_SCREEN_RECORDER.Core.Media.Contracts;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using ITBRecorderAgent.Engine;
 using ITBRecorderAgent.Providers.Audio;
 using ITBRecorderAgent.Providers.Video;
@@ -22,7 +24,7 @@ namespace ITB_SCREEN_RECORDER.AgentWorker.Engine
         public bool IsPrimary { get; }
         public DxgiDisplayDescriptor Descriptor { get; }
         public IScreenCaptureProvider? ScreenCapture { get; }
-        public FfmpegProcessManager? Ffmpeg { get; }
+        public IMediaStreamEncoder? Ffmpeg { get; }
         public VideoPipeline? VideoPipe { get; }
         public CancellationTokenSource? Cts { get; }
         public Task? CaptureTask { get; set; }
@@ -38,7 +40,7 @@ namespace ITB_SCREEN_RECORDER.AgentWorker.Engine
             bool isPrimary,
             DxgiDisplayDescriptor descriptor,
             IScreenCaptureProvider? screenCapture,
-            FfmpegProcessManager? ffmpeg,
+            IMediaStreamEncoder? ffmpeg,
             VideoPipeline? videoPipe,
             CancellationTokenSource? cts,
             bool? hasAudio = null)
@@ -502,7 +504,7 @@ namespace ITB_SCREEN_RECORDER.AgentWorker.Engine
 
             screenCapture.Initialize();
 
-            var ffmpeg = new FfmpegProcessManager(_config);
+            var ffmpeg = CreateStreamEncoder();
             int targetFps = desc.IsPrimary ? baselineFps : Math.Min(20, baselineFps);
             var videoPipe = new VideoPipeline(screenCapture.Width, screenCapture.Height, targetFps, desc.X, desc.Y);
 
@@ -692,6 +694,12 @@ namespace ITB_SCREEN_RECORDER.AgentWorker.Engine
             string ext = Path.GetExtension(baseDestination);
 
             return Path.Combine(dir, $"{fname}_{displayId}{ext}");
+        }
+
+        private IMediaStreamEncoder CreateStreamEncoder()
+        {
+            Logger.Info("[ENGINE] Initializing InProcess FFmpeg encoder (NuGet in-memory bindings, zero-subprocess)...");
+            return new FfmpegInProcessEncoder(_config);
         }
 
         public void Dispose()

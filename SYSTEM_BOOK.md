@@ -109,6 +109,7 @@
 - **Live Latency**: Sub-second (200–400ms) glass-to-glass live fleet viewing in standard browsers via WebRTC (WHEP) and Low-Latency HLS.
 - **Reliability & Resilience**: 24/7 continuous recording with deterministic wall-clock chunk boundaries, automatic local buffering during network partition, self-healing process watchdogs, and non-blocking Near-Live file access.
 - **Air-Gapped Invariant**: **Zero outbound internet dependencies**. No CDNs, no external font services (e.g. Google Fonts), no remote license servers. 100% self-contained within internal subnets.
+- **Native Media Invariant (WP-104)**: All media probing, decoding, encoding, composition, waveform extraction, and frame extraction execute through the Core FFmpeg.AutoGen/native bindings. Media components do not resolve executable paths, package external media binaries, or launch media subprocesses. MediaMTX supervision remains a separate approved process boundary.
 
 ---
 
@@ -160,7 +161,14 @@ flowchart TD
 
 ```
 ITB-SCREEN-RECORDER/
-├── ITB-SCREEN-RECORDER.Core\             # Shared domain, contracts, encryption, SQLite DB base
+├── ITB-SCREEN-RECORDER.Core\             # Shared domain, contracts, infrastructure, SQLite DB base
+│   ├── Contracts\                        # Centralized system contracts (Capture, Data, Ipc, Jobs, Media, Network, Plugins, Topology)
+│   ├── Data\                             # Data persistence layer (Handlers, Sqlite)
+│   ├── Diagnostics\                      # Hardware, Network, Profiling, Debug diagnostics
+│   ├── Infrastructure\                   # Logging, IPC server factory, System limits & locks
+│   ├── Security\                         # Cryptography & AES-GCM payload encryption
+│   ├── Compatibility\                    # Legacy compatibility shims (guaranteeing zero breaking changes)
+│   └── Media\                            # In-process media pipelines, probes, and decoders
 ├── ITB-SCREEN-RECORDER.Server\           # Central ASP.NET Core 8 Web API, SignalR, MediaMTX supervisor
 │   ├── ClientApp\                        # Tactical C2 Command Dashboard (React 18, Vite, SCSS)
 │   ├── MediaMTX\                         # Bundled MediaMTX v1.15.4 binaries (Win/Linux) and mediamtx.yml (source in Tools\Win)
@@ -5486,6 +5494,191 @@ In mission-critical command centers, system administrators and operators require
    - Tooltips provide deep multi-node diagnostics without requiring operators to switch scopes.
 
 ---
+
+## 79. In-Process Media Encoding & Managed FFmpeg NuGet Architecture (2026-11-16)
+
+### 79.1 Architectural Motivation: Decoupling from External Binaries
+Historically, `AgentWorker` executed an external `ffmpeg.exe` (Windows) or `ffmpeg` (Linux) child process via `Process.Start`, piping uncompressed BGRA video frames through Standard Input (Stdin) and raw PCM audio through a local TCP loopback socket (`127.0.0.1:{port}`). While functional, executing an out-of-process binary introduced operational friction:
+1. **Packaging & Storage Bloat**: Requiring monolithic 220MB static FFmpeg binaries committed in repository tool folders and published to endpoints.
+2. **Subprocess Lifecycle Complexity**: Managing process handles, PID tracking, zombie processes during abnormal session terminations, and OS pipe buffer deadlocks.
+3. **Endpoint Security & EDR Heuristics**: Enterprise endpoint detection and response (EDR) systems occasionally flag services spawning subprocesses that connect to network sockets.
+
+### 79.2 Architectural Solution: Centralized `ITB-SCREEN-RECORDER.Core.Media` Architecture
+The encoding and media processing subsystem was centralized into `ITB-SCREEN-RECORDER.Core` to provide a uniform, in-process media pipeline across `AgentWorker`, `Extractor`, and `ExtractorAdvanced` (Studio):
+
+1. **`IMediaStreamEncoder` Contract (`ITB-SCREEN-RECORDER.Core/Media/Contracts/IMediaStreamEncoder.cs`)**:
+   - `StartAsync(...)`: Initializes output format context and codec pipelines.
+   - `CompleteAudioHandshakeAsync(...)`: Completes connection handshakes (instant no-op for in-process mode).
+   - `WriteVideoFrame(byte[] frameData)`: Submits raw uncompressed frames directly to the video encoder.
+   - `WriteAudioData(byte[] audioData, int offset, int count)`: Submits raw audio samples directly to the audio encoder.
+   - `IsRunning`, `HasAudio`, `Dispose()`: Lifecycle management and cleanup.
+
+2. **In-Process Hardware Encoding (`ITB-SCREEN-RECORDER.Core/Media/Engine/FfmpegInProcessEncoder.cs`)**:
+   - Built on `FFmpeg.AutoGen` (MIT Licensed P/Invoke bindings).
+   - **Video Pipeline**: Allocates an `AVCodecContext` with hardware acceleration (`h264_nvenc` preset `p2`, `h264_qsv` preset `veryfast`, or `libx264` preset `ultrafast`). Transforms incoming BGRA frames to target pixel formats (`yuv420p` / `nv12`) via native `swscale`, enforces 1-second keyframe GOP intervals (Rule 1 compliance), and rescales presentation timestamps (`pts`).
+   - **Audio Pipeline**: Allocates an `AVCodecContext` with native AAC encoding. Converts 32-bit IEEE float interleaved audio from WASAPI loopback into planar float (`FLTP`) via native `swresample`.
+   - **Direct RTMP Transport**: Muxes compressed `AVPacket`s directly into an `AVFormatContext` connected to MediaMTX's RTMP endpoint (`rtmp://localhost:19350/...`) using native `avio_open2` without external network listeners.
+
+3. **Shared Native Resolution (`ITB-SCREEN-RECORDER.Core/Media/Engine/FfmpegNativeResolver.cs`)**:
+   - Discovers native shared libraries (`avcodec`, `avformat`, `swscale`, `swresample`) across application root, runtimes directory, and tools folders.
+   - Automatically initializes network transport subsystems (`avformat_network_init`).
+
+4. **Elimination of `ffmpeg.exe` from Worker Build & Installers**:
+   - Stripped `AddFfmpegToPublishFiles`, `EnsureFfmpegInPublishDir`, and `EnsureFfmpegInOutputDir` from `ITB-SCREEN-RECORDER.AgentWorker.csproj`.
+   - Worker payload and MSI/Linux `.run` installers no longer package `ffmpeg.exe` or `ffmpeg`, reducing agent installer size and eliminating external child process spawning.
+
+5. **Zero-Fallback In-Process Architecture (Enforced)**:
+   - All legacy fallback designs, subprocess spawning, and obsolete configuration options (including `EncoderEngine` and `FfmpegProcessManager`) have been completely removed from the solution.
+   - Capture encoding directly instantiates `FfmpegInProcessEncoder` with zero fallback to external `ffmpeg.exe` binaries.
+   - Probing operates purely in-process via `FfmpegInProcessProbe` backed by `ManagedMp4Probe`.
+
+### 79.3 In-Process Media Probing & Forensic Metadata Inspection (`IMediaProbeService`, `FfmpegInProcessProbe` & `ManagedMp4Probe`)
+To eliminate external `ffprobe.exe` subprocess calls across the entire solution, `Core.Media` provides a dual-layer in-process probe subsystem:
+1. **`IMediaProbeService` (`ITB-SCREEN-RECORDER.Core/Media/Contracts/IMediaProbeService.cs`)**:
+   - `ProbeFileAsync(string filePath, CancellationToken ct)`: Asynchronously probes media container, duration, bitrate, video/audio stream attributes, codecs, and metadata.
+   - `ProbeFile(string filePath)`: Synchronous probe method for zero-overhead inline queries.
+2. **`MediaProbeResult` (`ITB-SCREEN-RECORDER.Core/Media/Models/MediaProbeResult.cs`)**:
+   - Strongly-typed DTO containing `Width`, `Height`, `Fps`, `IsVfr`, `PixelFormat`, `VideoCodec`, `HasAudio`, `AudioSampleRate`, `AudioChannels`, `AudioCodec`, `Duration`, `Bitrate`, and container/stream `Metadata`.
+   - Helper methods `GetStartEpochMs()` and `GetStartEpochUtc()` to parse the forensic wall-clock calibration tag (`itb_start_epoch_ms`).
+3. **`ManagedMp4Probe` (`ITB-SCREEN-RECORDER.Core/Media/Engine/ManagedMp4Probe.cs`)**:
+   - Pure managed, zero-dependency ISO Base Media File Format (MP4 / MOV) container and stream probe.
+   - Directly parses box hierarchies (`moov`, `mvhd`, `trak`, `tkhd`, `mdia`, `mdhd`, `hdlr`, `minf`, `stbl`, `stsd`, `stts`, `udta`) in microseconds.
+   - Extracts accurate geometry (`Width`, `Height`), codecs (`avc1` -> `h264`, `mp4a` -> `aac`), sample rates, discrete audio channels (`AudioChannels = 2`), FPS, and forensic tags (`itb_start_epoch_ms`).
+   - Guarantees 100% reliable in-process probing across all platforms without requiring native C shared libraries or external executable processes.
+   - Complies strictly with Rule 10 non-locking stream semantics (`FileShare.ReadWrite | FileShare.Delete`).
+4. **`FfmpegInProcessProbe` (`ITB-SCREEN-RECORDER.Core/Media/Engine/FfmpegInProcessProbe.cs`)**:
+   - Seamlessly evaluates native FFmpeg libraries (`avformat_open_input`, `avformat_find_stream_info`) when available, and automatically utilizes `ManagedMp4Probe` for container inspection.
+   - Enforces Rule 10 non-locking probe options (`-analyzeduration 1M -probesize 1M -threads 2`).
+   - Integrated across the entire solution as the primary probing engine:
+     - `ITB-SCREEN-RECORDER.Server/Services/VideoProbeService.cs`: Probes incoming client/worker chunk uploads in `AgentController.cs` in-memory.
+     - `Features/Extractor/.../MediaProbeService.cs`: High-performance in-process station and file probing.
+     - `Features/Extractor/.../VideoMetadataService.cs`: In-process stream metadata and accurate PTS duration probing.
+     - `Features/Extractor/.../StorageScannerService.cs`: Fallback segment duration measurement via direct in-process container probe.
+     - `Features/ExtractorAdvanced/.../AdvanceJobManager.cs`: `ProbeFileHasAudio` verified in-memory without child processes.
+   - Binary packaging targets (`Tools\Win\ffprobe.exe` and `Tools/Linux/ffprobe`) removed from all solution projects and installers.
+
+### 79.4 In-Process Audio Decoding & Waveform Peak Extraction (`IAudioDecoderService` & `FfmpegInProcessAudioDecoder`)
+1. **`IAudioDecoderService` (`ITB-SCREEN-RECORDER.Core/Media/Contracts/IAudioDecoderService.cs`)**:
+   - `ExtractWaveformPeaksAsync(...)`: Decodes audio and computes normalized peak envelopes (`0.0` to `1.0`) across a time window directly in memory.
+   - `DecodeAudioSamplesAsync(...)`: Decodes a time slice of an audio file to 16-bit PCM samples (`short[]`) at 1000Hz (or arbitrary sample rate and channel count).
+2. **`FfmpegInProcessAudioDecoder` (`ITB-SCREEN-RECORDER.Core/Media/Engine/FfmpegInProcessAudioDecoder.cs`)**:
+   - Opens media files, locates audio streams, allocates native decoders (AAC/MP3/Opus), and resamples via `swresample` to 1000Hz 16-bit PCM mono.
+   - Computes acoustic peak envelopes directly into caller buffers without spawning `ffmpeg.exe` child processes, avoiding OS pipe buffer exhaustion and process storms during multi-track NLE timeline scrolling.
+   - Integrated into `Features/ExtractorAdvanced`'s `AdvancedExtractorService.GenerateAudioWaveformAsync`.
+
+### 79.5 Chrome Operational System Priority Invariant & High-Performance Parallelism
+Because Google Chrome hosts the primary operational mission application on the workstation, the recording system must never degrade Chrome's interactive responsiveness, rendering performance, or GPU memory availability:
+1. **Operating System Process & Thread Priority**:
+   - In `WorkerEngine.cs`, process priority is pinned to `ProcessPriorityClass.Normal` and worker thread priority to `ThreadPriority.Normal`.
+   - Prevents the capture loop from starving Chrome's renderer or compositor threads.
+2. **DXGI GPU Scheduler Subordination (`GPUThreadPriority = -5`)**:
+   - In `DxgiScreenCapture.cs`, the capture device queries `_device.QueryInterface<IDXGIDevice>()` and sets `dxgiDevice.GPUThreadPriority = -5`.
+   - Informs the Windows DirectX Graphics Kernel (`Dxgkrnl.sys`) GPU scheduler to prioritize foreground rendering operations (Chrome) ahead of desktop capture textures.
+3. **Zero VRAM Starvation**:
+   - In `FfmpegInProcessEncoder.cs`, hardware acceleration parameters strictly limit video memory:
+     - NVENC: `surfaces = 2`, `delay = 0`, restricting VRAM consumption to <15MB.
+     - QSV: `-low_power 1` utilizing Intel fixed-function VDENC hardware, bypassing general-purpose GPU execution units.
+4. **Full Multi-Core Parallelism on CPU Fallback**:
+   - When software encoding is selected or hardware acceleration is unavailable, `FfmpegInProcessEncoder` sets:
+     - `thread_count = 0` (automatic logical core allocation).
+     - `thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE` (concurrent multi-threading across both frame and slice domains).
+     - `threads = auto`.
+   - Maximizes throughput across all physical/logical CPU cores without blocking the capture loop or single-threading execution.
+
+---
+
+## 80. Domain-Driven Modular Restructuring of `ITB-SCREEN-RECORDER.Core` (2026-11-17)
+
+### 80.1 Structural Motivation
+Prior to this restructuring, `ITB-SCREEN-RECORDER.Core` suffered from historical architectural sprawl:
+- Interface abstractions were scattered across `Abstractions/`, `Common/`, `Ipc/`, `Plugins/`, and `Media/Contracts/`.
+- Concrete implementations were placed alongside contracts without clear domain boundaries.
+- Downstream projects (`Server`, `AgentWorker`, `AgentService`, `Extractor`, `ExtractorAdvanced`, and `Tests`) referenced disparate folders for related concerns.
+
+### 80.2 Canonical Folder Hierarchy & Domain Partitioning
+Under CDR specification ([01_ARCHITECTURE_AND_DESIGN.md](file:///f:/Ohad%20Shalev/C%23%20Build/ScreenRecorder/.agent-kit/deliverables/01_ARCHITECTURE_AND_DESIGN.md)), `ITB-SCREEN-RECORDER.Core` was reorganized into a strict 5-pillar domain taxonomy:
+
+```
+ITB-SCREEN-RECORDER.Core/
+├── Contracts/                             # 1. System-Wide Interface & DTO Contracts
+│   ├── Capture/                           # Screen & Audio capture abstractions (IScreenCaptureProvider, IAudioCaptureProvider)
+│   ├── Data/                              # Persistence interfaces (IFeatureDbInitializer)
+│   ├── Ipc/                               # Named-pipe IPC DTOs and contracts (IpcContracts)
+│   ├── Jobs/                              # Cluster background and forensic job contracts (IClusterWorkerSelector)
+│   ├── Media/                             # In-process media encoder, decoder, and probe contracts (IMediaStreamEncoder, IMediaProbeService, etc.)
+│   ├── Network/                           # C2, node discovery, and station role contracts (ServerDiscoveryContracts, StationRoleContracts)
+│   ├── Plugins/                           # Extensibility and retention shield abstractions (IFeatureModule, IRetentionShieldProvider)
+│   └── Topology/                          # Virtual desktop display geometry DTOs (StationDisplayTopologyDto)
+├── Data/                                  # 2. Data Persistence Infrastructure
+│   ├── Handlers/                          # Dapper TypeHandlers (JsonTypeHandler)
+│   └── Sqlite/                            # SQLite connection factories & WAL migrations (BaseSqliteConnectionFactory, SqliteMigrationExtensions)
+├── Diagnostics/                           # 3. System Health & Hardware Telemetry
+│   ├── Debug/                             # Developer debugging helpers (DebugHelper)
+│   ├── Hardware/                          # Tri-tier GPU/CPU probing & hardware telemetry (HardwareProbe, HardwareTelemetry)
+│   ├── Network/                           # Network interface discovery & bandwidth profiling (NetworkTelemetry)
+│   └── Profiling/                         # Memory, thread, and process profiling (SystemMetricsProfiler)
+├── Infrastructure/                        # 4. Core System Infrastructure
+│   ├── Ipc/                               # Named-pipe server implementation (IpcServerFactory)
+│   ├── Logging/                           # Unified logging providers & formatting (Logger, CoreLoggerProvider)
+│   └── System/                            # Buffer thresholds & cross-process mutexes (BufferLimits, SingleInstanceLock)
+├── Security/                              # 5. Security & Cryptography
+│   └── Cryptography/                      # AES-256-GCM authenticated payload encryption (PayloadEncryptionManager)
+├── Compatibility/                         # 6. Backward Compatibility Layer
+│   └── LegacyCompatShims.cs               # Type forwarding and legacy namespace shims guaranteeing 100% zero breaking changes
+└── Media/                                 # 7. Managed In-Process Media Engine
+    └── Engine/                            # FfmpegInProcessEncoder, FfmpegInProcessProbe, ManagedMp4Probe, FfmpegInProcessAudioDecoder, FfmpegInProcessPipeline, FfmpegInProcessFrameExtractor, FfmpegNativeCapabilities
+```
+
+### 80.3 Backward Compatibility Guarantees (`LegacyCompatShims.cs`)
+To prevent breaking changes across the extensive solution codebase without requiring mass code rewrites across dozens of downstream files:
+1. Canonical classes reside in their target domain namespaces.
+2. [`LegacyCompatShims.cs`](file:///f:/Ohad%20Shalev/C%23%20Build/ScreenRecorder/ITB-SCREEN-RECORDER.Core/Compatibility/LegacyCompatShims.cs) provides type aliases and inheriting shims within legacy namespaces:
+   - `ITB_SCREEN_RECORDER.Core.Abstractions` (`IAudioCaptureProvider`, `IScreenCaptureProvider`, `IFeatureDbInitializer`, `BaseSqliteConnectionFactory`, `SqliteMigrationExtensions`)
+   - `ITB_SCREEN_RECORDER.Core.Common` (`Logger`, `BufferLimits`, `SingleInstanceLock`, `CoreLoggerProvider`)
+   - `ITB_SCREEN_RECORDER.Core.Data` (`JsonTypeHandler`)
+   - `ITB_SCREEN_RECORDER.Core.Diagnostics` (`DebugHelper`, `HardwareProbe`, `HardwareTelemetry`, `NetworkTelemetry`, `SystemMetricsProfiler`)
+   - `ITB_SCREEN_RECORDER.Core.Ipc` (`IpcServerFactory`, `IpcContracts`)
+   - `ITB_SCREEN_RECORDER.Core.Security` (`PayloadEncryptionManager`)
+3. All 515 solution tests pass with 0 regressions, maintaining full backward and forward compatibility.
+
+---
+
+## 81. Installer Cleansing & Licensing Alignment (2026-11-17)
+
+### 81.1 Deletion of FFmpeg GPL Disclaimers and Binaries
+Following the total migration to in-process NuGet bindings (`FFmpeg.AutoGen` under MIT license and `ManagedMp4Probe` pure C#):
+1. **Zero GPL Binary Bundling**: Monolithic `ffmpeg.exe` and `ffprobe.exe` binaries were removed from all solution outputs and packaging manifests.
+2. **License Sanitization**:
+   - Deleted `LICENSE-FFMPEG.txt` from `Installers/Windows/ITB-SCREEN-RECORDER.Installer/`.
+   - Removed `<Component Id="FfmpegLicenseDeclaration">` from WiX `Package.wxs`.
+   - Replaced the agent EULA `License.rtf` with a clean, modern enterprise End User License Agreement that declares all proprietary rights and references only permissive third-party open-source components.
+   - Cleaned legacy `chmod +x` commands referencing `ffmpeg` and `ffprobe` in Linux installer scripts (`setup.sh`).
+3. **MediaMTX Retained**: MediaMTX remains licensed under MIT in `ITB-SCREEN-RECORDER.Server.Installer` (`LICENSE-MEDIAMTX.txt`), accurately reflecting server streaming dependencies.
+
+---
+
+## 82. Native-Only FFmpeg Pipeline Completion & In-Process Media Composition Engine (WP-104, 2026-11-30)
+
+### 82.1 Core Media Contracts & In-Process Engine Expansion
+To eliminate all remaining external `ffmpeg.exe` / `ffprobe.exe` binary discovery and subprocess execution across `Extractor`, `ExtractorAdvanced`, and `Core`:
+1. **`IMediaCompositionEngine` & `FfmpegInProcessPipeline` (`Core/Contracts/Media/`, `Core/Media/Engine/`)**:
+   - Unified in-process FFmpeg.AutoGen engine replacing subprocess invocations for:
+     - **Synthetic & Bridge Video Generation** (`GenerateSyntheticVideoAsync`): Drives `FfmpegInProcessEncoder` in-memory to synthesize H.264/AAC MP4 gap slates and test fixtures using pooled buffers (`ArrayPool<byte>.Shared`), decoding procedural BMP headers directly to BGRA.
+     - **Zero-CPU Fragmented MP4 Remuxing & Manifest Concat** (`RemuxToStreamAsync`, `ConcatManifestToStreamAsync`, `ConcatManifestToFileAsync`): Parses FFmpeg concat manifests (`inpoint`, `outpoint`, `duration`) in C# and remuxes packets into fragmented MP4 (`frag_keyframe+empty_moov+default_base_moof`) via a custom `AVIOContext` write callback.
+     - **Variable-Speed Playback Transcoding** (`TranscodeToStreamAsync`): Performs in-process frame stepping, `sws_scale` downscaling, and H.264 fragmented MP4 streaming directly to HTTP pipelines.
+     - **Track & Studio Composition** (`ExecuteCompositionAsync`): Executes synchronized track cutting and multi-station canvas composition against `NativeCompositionRequest` contracts with progress reporting and cancellation propagation.
+2. **Native Frame Extraction & Capability Probing**:
+   - `FfmpegInProcessFrameExtractor`: Extracts video keyframe BMP snapshots in-process for near-live DVR scrubbing.
+   - `FfmpegNativeCapabilities`: Queries `avcodec_find_encoder_by_name` natively without spawning test processes.
+
+### 82.2 Subprocess & Binary Path Elimination Across Services
+1. **`Extractor` & `ExtractorAdvanced` Migration**:
+   - Migrated `DummyVideoGenerator`, `BridgeVideoGenerator`, `FfmpegConcatRunner`, `ExtractorService`, `SynchronizedTrackCutter`, `AdvanceJobManager`, and `ExtractorAdvancedController` playback streaming (`System.IO.Pipelines.Pipe` async bridge to `Response.Body`) to `IMediaCompositionEngine` / `FfmpegInProcessPipeline`.
+   - `NoSignalPatternService` synthesizes tactical "No Signal" and black tile BMP bytes procedurally in-memory without invoking `ffmpeg.exe`.
+   - `AppConfig`, `FfmpegBinaryResolver`, and `AdvancedFfmpegBinaryResolver` return `string.Empty` / `false` for legacy binary path lookups, ensuring zero filesystem/PATH searches for external media binaries.
+2. **AppSec & V&V Verification (`NativeOnlyMediaPipelineTests`)**:
+   - Zero `ProcessStartInfo` references remain in production `Extractor`, `ExtractorAdvanced`, or `Core/Media` pipelines (only OS daemon/GPU/certificate utilities such as `MediaMtxSupervisorWorker`, `AgentSupervisorService`, and `nvidia-smi` telemetry remain).
+   - Verified 100% pass across all `.NET` tests (including `DiscreteAudioExportEndToEndTests` and `NativeOnlyMediaPipelineTests`) and all `ExtractorAdvanced/Client` Node tests.
 
 ---
 

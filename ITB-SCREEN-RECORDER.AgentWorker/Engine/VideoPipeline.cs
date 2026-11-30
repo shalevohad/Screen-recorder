@@ -2,6 +2,7 @@
 // File: ITBRecorderAgent/Engine/VideoPipeline.cs
 // ==========================================
 using ITB_SCREEN_RECORDER.Core.Common;
+using ITB_SCREEN_RECORDER.Core.Media.Contracts;
 using ITBRecorderAgent.Providers.Video;
 using ITBRecorderAgent.Providers.Video.Mouse;
 using System;
@@ -46,7 +47,7 @@ namespace ITBRecorderAgent.Engine
             Logger.Info($"[WORKER:VIDEO-PIPE] Initialized pipeline. FrameSize: {frameSize / 1024 / 1024.0:F2}MB, Resolution: {width}x{height}, BaselineFps: {baselineFps}, Offset: ({screenOffsetX},{screenOffsetY})");
         }
 
-        public Task StartWriterAsync(FfmpegProcessManager ffmpeg, Action onPipeBroken, Action<long> onBytesSent, CancellationToken ct)
+        public Task StartWriterAsync(IMediaStreamEncoder ffmpeg, Action onPipeBroken, Action<long> onBytesSent, CancellationToken ct)
         {
             return Task.Run(async () =>
             {

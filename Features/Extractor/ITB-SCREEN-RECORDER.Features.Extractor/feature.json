@@ -1,7 +1,7 @@
 {
   "id": "extractor-slicer",
   "name": "Session Extractor",
-  "version": "1.0.0",
+  "version": "1.0.71",
   "description": "Enables time-range video slicing, FFmpeg concatenation, and TAR archiving export.",
   "author": "ITB",
   "defaultSelected": true,
@@ -9,14 +9,5 @@
   "dependencies": [],
   "apiRoutes": [],
   "supersedes": [],
-  "requireTools": [
-    {
-      "name": "ffmpeg",
-      "destination": "."
-    },
-    {
-      "name": "ffprobe",
-      "destination": "."
-    }
-  ]
+  "requireTools": []
 }

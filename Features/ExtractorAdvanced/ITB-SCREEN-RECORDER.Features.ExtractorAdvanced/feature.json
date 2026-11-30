@@ -1,7 +1,7 @@
 {
   "id": "extractor-advanced-studio",
   "name": "Editing & Export Studio",
-  "version": "1.0.0",
+  "version": "1.0.71",
   "description": "Frame-accurate non-linear editing studio, extending the base Extractor timeline.",
   "author": "ITB",
   "defaultSelected": false,
@@ -9,14 +9,5 @@
   "supersedes": [
     "extractor-slicer"
   ],
-  "requireTools": [
-    {
-      "name": "ffmpeg",
-      "destination": "."
-    },
-    {
-      "name": "ffprobe",
-      "destination": "."
-    }
-  ]
+  "requireTools": []
 }

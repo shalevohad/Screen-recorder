@@ -2,11 +2,12 @@
 // File: Features/Extractor/Services/Jobs/DummyVideoGenerator.cs
 // ==========================================
 using System;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using Microsoft.Extensions.Logging;
 
 namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
@@ -15,6 +16,7 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
     {
         private readonly IFfmpegBinaryResolver _binaryResolver;
         private readonly INoSignalPatternService _patternService;
+        private readonly IMediaCompositionEngine _pipeline = new FfmpegInProcessPipeline();
         private readonly ILogger<DummyVideoGenerator> _logger;
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _cachedDummies = new();
 
@@ -91,83 +93,26 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
 
         private async Task GenerateProceduralDummyAsync(string outputPath, string width, string height, string fpsStr, double durationSeconds, bool hasAudio, CancellationToken ct)
         {
-            string ffmpegPath = _binaryResolver.ResolveFfmpeg();
-            string durStr = durationSeconds.ToString("0.000", CultureInfo.InvariantCulture);
-            string? tempImg = null;
-
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
             var effectiveCt = timeoutCts.Token;
 
-            try
-            {
-                byte[] noSignalBytes = await _patternService.GetOrCreateNoSignalFrameAsync(ffmpegPath, effectiveCt);
+            int w = int.TryParse(width, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pw) && pw > 0 ? pw : 1920;
+            int h = int.TryParse(height, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ph) && ph > 0 ? ph : 1080;
+            double fps = double.TryParse(fpsStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double pf) && pf > 0 ? pf : 30.0;
 
-                if (noSignalBytes != null && noSignalBytes.Length > 0)
-                {
-                    tempImg = Path.Combine(Path.GetTempPath(), $"nosignal_dummy_{Guid.NewGuid():N}.jpg");
-                    await File.WriteAllBytesAsync(tempImg, noSignalBytes, effectiveCt);
-
-                    string imageFilter = $"scale={width}:{height}:force_original_aspect_ratio=decrease," +
-                                         $"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black";
-
-                    string audioInput = hasAudio ? $"-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 " : "";
-                    string audioCodec = hasAudio ? "-c:a aac -b:a 64k " : "-an ";
-
-                    string imgArgs = $"-y -nostdin -loglevel error " +
-                                     $"-loop 1 -framerate {fpsStr} -i \"{tempImg.Replace('\\', '/')}\" " +
-                                     $"{audioInput}" +
-                                     $"-vf \"{imageFilter}\" " +
-                                     $"-c:v libx264 -preset ultrafast -tune stillimage -crf 24 -pix_fmt yuv420p " +
-                                     $"{audioCodec}-t {durStr} \"{outputPath.Replace('\\', '/')}\"";
-
-                    using var proc = Process.Start(new ProcessStartInfo
-                    {
-                        FileName = ffmpegPath,
-                        Arguments = imgArgs,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    });
-
-                    if (proc != null)
-                    {
-                        await proc.WaitForExitAsync(effectiveCt);
-                        if (proc.ExitCode == 0 && File.Exists(outputPath) && new FileInfo(outputPath).Length > 1024)
-                        {
-                            return;
-                        }
-                    }
-                }
-
-                string fbAudioInput = hasAudio ? $"-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 " : "";
-                string fbAudioCodec = hasAudio ? "-c:a aac -b:a 64k " : "-an ";
-
-                string fallbackArgs = $"-y -nostdin -loglevel error " +
-                                      $"-f lavfi -i color=c=black:s={width}x{height}:r={fpsStr} " +
-                                      $"{fbAudioInput}" +
-                                      $"-c:v libx264 -preset ultrafast -tune stillimage -crf 26 -pix_fmt yuv420p " +
-                                      $"{fbAudioCodec}-t {durStr} \"{outputPath.Replace('\\', '/')}\"";
-
-                using var fallbackProcess = Process.Start(new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = fallbackArgs,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                });
-
-                if (fallbackProcess != null)
-                {
-                    await fallbackProcess.WaitForExitAsync(effectiveCt);
-                }
-            }
-            finally
-            {
-                if (tempImg != null && File.Exists(tempImg))
-                {
-                    try { File.Delete(tempImg); } catch { }
-                }
-            }
+            byte[]? noSignalBytes = await _patternService.GetOrCreateNoSignalFrameAsync(string.Empty, effectiveCt).ConfigureAwait(false);
+            await _pipeline.GenerateSyntheticVideoAsync(
+                outputPath,
+                w,
+                h,
+                fps,
+                durationSeconds,
+                hasAudio,
+                48000,
+                2,
+                noSignalBytes,
+                effectiveCt).ConfigureAwait(false);
         }
     }
 }

@@ -3,7 +3,6 @@
 // ==========================================
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -11,6 +10,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using ITB_SCREEN_RECORDER.Core.Contracts.Keystroke;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
 using Microsoft.Extensions.Logging;
 
@@ -22,6 +23,7 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
         private readonly IMediaProbeService _mediaProbeService;
         private readonly IFfmpegBinaryResolver _binaryResolver;
         private readonly IKeystrokeSrtGenerator? _srtGenerator;
+        private readonly IMediaCompositionEngine _pipeline = new FfmpegInProcessPipeline();
         private readonly ILogger<SynchronizedTrackCutter> _logger;
         private static readonly SemaphoreSlim _concurrencyThrottle = new(2, 2);
 
@@ -260,7 +262,6 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             }
 
             string outputPath = Path.Combine(tempOutputDir, $"{safeStationId}_{DateTime.UtcNow:yyyyMMdd_HHmmss}.mp4");
-            string ffmpegPath = _binaryResolver.ResolveFfmpeg();
 
             await _concurrencyThrottle.WaitAsync(ct);
             try
@@ -373,13 +374,15 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
                         ? $"-map {audioInputIdx}:a? -c:a aac -b:a 128k -ar {safeAudioRate} -ac {safeAudioChannels}"
                         : "-an";
 
-                    string arguments = $"-nostdin -v error -progress pipe:1 -fflags +genpts+discardcorrupt " +
-                                       $"-f concat -safe 0 -i \"{manifest0.Replace('\\', '/')}\" " +
-                                       $"-f concat -safe 0 -i \"{manifest1.Replace('\\', '/')}\" " +
-                                       $"{subInputArgs} -filter_complex \"{filterGraph}\" {mapArgs} " +
-                                       $"-c:v libx264 -preset fast -crf 17 -fps_mode cfr -r {fpsStr} -avoid_negative_ts make_zero {audioArg} -movflags +faststart -y \"{outputPath.Replace('\\', '/')}\"";
-
-                    return await ExecuteFfmpegCommandAsync(ffmpegPath, arguments, outputPath, trackHasAudio, maxDuration, stationId, progress, ct);
+                    return await ExecuteNativeCompositionAsync(
+                        new[] { manifest0, manifest1 },
+                        filterGraph,
+                        outputPath,
+                        trackHasAudio,
+                        maxDuration,
+                        stationId,
+                        progress,
+                        ct);
                 }
                 else
                 {
@@ -505,12 +508,15 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
                         ? $"-c:a aac -b:a 128k -ar {safeAudioRate} -ac {safeAudioChannels}"
                         : "-an";
 
-                    string arguments = $"-nostdin -v error -progress pipe:1 -fflags +genpts+discardcorrupt " +
-                                       $"-f concat -safe 0 -i \"{tempManifestPath.Replace('\\', '/')}\" " +
-                                       $"{audioInputArg} {subInputArgs} {mapArgs} -vf \"{videoFilterArg}\" " +
-                                       $"-c:v libx264 -preset veryfast -crf 20 -avoid_negative_ts make_zero {audioArg} -movflags +faststart -y \"{outputPath.Replace('\\', '/')}\"";
-
-                    return await ExecuteFfmpegCommandAsync(ffmpegPath, arguments, outputPath, trackHasAudio, runningSeconds, stationId, progress, ct);
+                    return await ExecuteNativeCompositionAsync(
+                        new[] { tempManifestPath },
+                        videoFilterArg,
+                        outputPath,
+                        trackHasAudio,
+                        runningSeconds,
+                        stationId,
+                        progress,
+                        ct);
                 }
             }
             finally
@@ -527,9 +533,9 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             }
         }
 
-        private async Task<(string OutputFilePath, bool HasAudio)> ExecuteFfmpegCommandAsync(
-            string ffmpegPath,
-            string arguments,
+        private async Task<(string OutputFilePath, bool HasAudio)> ExecuteNativeCompositionAsync(
+            IReadOnlyList<string> manifestPaths,
+            string? filterGraph,
             string outputPath,
             bool trackHasAudio,
             double expectedDurationSec,
@@ -537,76 +543,33 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             IProgress<(double SecondsProcessed, double Fps, double SpeedMultiplier)>? progress,
             CancellationToken ct)
         {
-            var startInfo = new ProcessStartInfo
+            var inputs = manifestPaths
+                .Where(p => !string.IsNullOrWhiteSpace(p))
+                .Select(p => new NativeCompositionInput
+                {
+                    PathOrManifest = p,
+                    IsConcatManifest = p.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                })
+                .ToList();
+
+            var caps = _binaryResolver.GetCapabilities();
+            var request = new NativeCompositionRequest
             {
-                FileName = ffmpegPath,
-                Arguments = arguments,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
+                Inputs = inputs,
+                FilterComplex = filterGraph,
+                OutputPath = outputPath,
+                VideoEncoderName = caps.VideoEncoder,
+                IncludeAudio = trackHasAudio,
+                MaxDurationSeconds = expectedDurationSec > 0 ? expectedDurationSec : null
             };
 
-            using var process = new Process { StartInfo = startInfo };
-            process.Start();
-            ExtractorGarbageCollectorService.TrackProcess(process.Id);
-
-            try
+            bool ok = await _pipeline.ExecuteCompositionAsync(request, progress, ct).ConfigureAwait(false);
+            if (!ok)
             {
-                var readProgressTask = Task.Run(async () =>
-                {
-                    using var reader = process.StandardOutput;
-                    string? line;
-                    double currentSeconds = 0;
-                    double currentFps = 0;
-                    double currentSpeed = 1.0;
-
-                    while ((line = await reader.ReadLineAsync(ct)) != null)
-                    {
-                        var parts = line.Split('=', 2);
-                        if (parts.Length != 2) continue;
-
-                        string key = parts[0].Trim();
-                        string val = parts[1].Trim();
-
-                        if (key == "out_time_us" && long.TryParse(val, out long us))
-                        {
-                            currentSeconds = Math.Max(currentSeconds, us / 1_000_000.0);
-                            progress?.Report((currentSeconds, currentFps, currentSpeed));
-                        }
-                        else if (key == "fps" && double.TryParse(val, NumberStyles.Any, CultureInfo.InvariantCulture, out double f))
-                        {
-                            currentFps = f;
-                        }
-                        else if (key == "speed")
-                        {
-                            string sClean = val.TrimEnd('x', 'X').Trim();
-                            if (double.TryParse(sClean, NumberStyles.Any, CultureInfo.InvariantCulture, out double sp) && sp > 0)
-                            {
-                                currentSpeed = sp;
-                            }
-                        }
-                        else if (key == "progress")
-                        {
-                            progress?.Report((currentSeconds, currentFps, currentSpeed));
-                        }
-                    }
-                }, ct);
-
-                string errorOutput = await process.StandardError.ReadToEndAsync(ct);
-                await Task.WhenAll(process.WaitForExitAsync(ct), readProgressTask);
-
-                if (process.ExitCode != 0)
-                {
-                    throw new InvalidOperationException($"FFmpeg failed for {stationId} (ExitCode {process.ExitCode}): {errorOutput.Trim()}");
-                }
-
-                return (outputPath, trackHasAudio);
+                throw new InvalidOperationException($"Native FFmpeg composition failed for {stationId}.");
             }
-            finally
-            {
-                try { ExtractorGarbageCollectorService.UntrackProcess(process.Id); } catch { }
-            }
+
+            return (outputPath, trackHasAudio);
         }
         private static double MapEpochToOutputSeconds(long epochMs, List<TimeInterval>? activeSegments, double maxDuration)
         {

@@ -4,10 +4,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 
 namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
 {
@@ -26,56 +26,14 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             Logger = logger;
         }
 
-        public virtual string ResolveFfmpeg() => ResolveBinary("ffmpeg");
-        public virtual string ResolveFfprobe() => ResolveBinary("ffprobe");
+        public virtual string ResolveFfmpeg() => string.Empty;
+        public virtual string ResolveFfprobe() => string.Empty;
 
         public virtual string ResolveBinary(string baseName)
         {
             string binaryName = OperatingSystem.IsWindows() ? $"{baseName}.exe" : baseName;
 
-            // 1. Explicit path defined in options configuration
-            if (baseName.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrWhiteSpace(Options.FfmpegPath) &&
-                File.Exists(Options.FfmpegPath))
-            {
-                EnsureLinuxExecutablePermissions(Options.FfmpegPath);
-                return Options.FfmpegPath;
-            }
-
-            // 2. Discover alongside active executing assembly
-            string? assemblyDir = Path.GetDirectoryName(GetType().Assembly.Location);
-            if (!string.IsNullOrWhiteSpace(assemblyDir))
-            {
-                string pluginBin = Path.Combine(assemblyDir, binaryName);
-                if (File.Exists(pluginBin))
-                {
-                    EnsureLinuxExecutablePermissions(pluginBin);
-                    return pluginBin;
-                }
-            }
-
-            // 3. Scan candidate search directories
-            foreach (var candidateDir in GetCandidateDirectories())
-            {
-                string fullPath = Path.Combine(candidateDir, binaryName);
-                if (File.Exists(fullPath))
-                {
-                    EnsureLinuxExecutablePermissions(fullPath);
-                    return fullPath;
-                }
-            }
-
-            // 4. Standard Linux search locations
-            if (OperatingSystem.IsLinux())
-            {
-                string[] standardPaths = { $"/usr/bin/{binaryName}", $"/usr/local/bin/{binaryName}" };
-                foreach (var path in standardPaths)
-                {
-                    if (File.Exists(path)) return path;
-                }
-            }
-
-            return binaryName;
+            return string.Empty;
         }
 
         public FfmpegHardwareCapabilities GetCapabilities()
@@ -124,11 +82,10 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
         /// <returns>The verified hardware encoding capabilities descriptor.</returns>
         protected virtual FfmpegHardwareCapabilities ProbeHardwareCapabilities()
         {
-            string ffmpegPath = ResolveFfmpeg();
-            Logger.LogInformation("[FFmpeg Resolver] Probing hardware encoder capabilities once with binary: {Path}", ffmpegPath);
+            Logger.LogInformation("[FFmpeg Resolver] Probing hardware encoder capabilities through native bindings.");
 
             // 1. Probe NVIDIA NVENC (CUDA)
-            if (TestSyntheticEncoder(ffmpegPath, "-hwaccel cuda", "h264_nvenc"))
+            if (TestSyntheticEncoder("h264_nvenc"))
             {
                 Logger.LogInformation("[FFmpeg Resolver] >>> NVIDIA GPU acceleration verified: h264_nvenc engaged.");
                 return new FfmpegHardwareCapabilities
@@ -143,7 +100,7 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             }
 
             // 2. Probe Intel QuickSync (QSV)
-            if (TestSyntheticEncoder(ffmpegPath, "-hwaccel qsv", "h264_qsv"))
+            if (TestSyntheticEncoder("h264_qsv"))
             {
                 Logger.LogInformation("[FFmpeg Resolver] >>> Intel QSV hardware acceleration verified: h264_qsv engaged.");
                 return new FfmpegHardwareCapabilities
@@ -170,31 +127,11 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             };
         }
 
-        private bool TestSyntheticEncoder(string ffmpegPath, string hwaccel, string encoder)
+        private bool TestSyntheticEncoder(string encoder)
         {
             try
             {
-                string args = $"{hwaccel} -f lavfi -i color=c=black:s=64x64:d=0.1 -c:v {encoder} -f null -";
-                var psi = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = args,
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var process = new Process { StartInfo = psi };
-                process.Start();
-
-                if (!process.WaitForExit(2500))
-                {
-                    process.Kill(entireProcessTree: true);
-                    return false;
-                }
-
-                return process.ExitCode == 0;
+                return FfmpegNativeCapabilities.SupportsEncoder(encoder);
             }
             catch
             {
@@ -202,30 +139,5 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             }
         }
 
-        protected virtual IEnumerable<string> GetCandidateDirectories()
-        {
-            var baseDir = AppContext.BaseDirectory;
-            yield return Path.Combine(baseDir, "Features", "Extractor");
-            yield return Path.Combine(baseDir, "Features", "Extractor", "Bin");
-            yield return Path.Combine(baseDir, "Features", "Extractor", "Tools", "Win");
-            yield return baseDir;
-        }
-
-        protected virtual void EnsureLinuxExecutablePermissions(string filePath)
-        {
-            if (!OperatingSystem.IsLinux() || !File.Exists(filePath)) return;
-
-            try
-            {
-                File.SetUnixFileMode(filePath,
-                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                    UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                    UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogWarning(ex, "Failed to set Unix execution permissions on: {Path}", filePath);
-            }
-        }
     }
 }

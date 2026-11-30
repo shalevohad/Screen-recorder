@@ -18,6 +18,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
 using ITB_SCREEN_RECORDER.Core.Configuration;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 
 namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
 {
@@ -739,36 +740,19 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
                     }
                 }
 
-                // Final fallback probe via FFprobe only if not derivable from file metadata
-                // The file is finalized on disk: sample accurate duration using FFprobe
-                string? ffprobePath = ResolveFfprobePath();
-                if (!string.IsNullOrWhiteSpace(ffprobePath) && File.Exists(ffprobePath))
+                // High-performance in-process probing via Core.Media native bindings (zero external process)
+                try
                 {
-                    var psi = new ProcessStartInfo
+                    var inProcessProbe = new FfmpegInProcessProbe();
+                    var probeResult = inProcessProbe.ProbeFile(filePath);
+                    if (probeResult.Success && probeResult.Duration.TotalMilliseconds > 50)
                     {
-                        FileName = ffprobePath,
-                        Arguments = $"-v error -analyzeduration 1M -probesize 1M -threads 2 -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 \"{filePath.Replace('\\', '/')}\"",
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                    using var proc = Process.Start(psi);
-                    if (proc != null)
-                    {
-                        if (proc.WaitForExit(3000))
-                        {
-                            string output = proc.StandardOutput.ReadToEnd().Trim();
-                            if (double.TryParse(output, NumberStyles.Any, CultureInfo.InvariantCulture, out double durSec) && durSec > 0.05)
-                            {
-                                return (long)Math.Round(durSec * 1000.0);
-                            }
-                        }
-                        else
-                        {
-                            try { proc.Kill(); } catch { }
-                        }
+                        return (long)Math.Round(probeResult.Duration.TotalMilliseconds);
                     }
+                }
+                catch (Exception pEx)
+                {
+                    _logger.LogWarning(pEx, "[STORAGE SCANNER] In-process duration probe failed for '{Path}'.", filePath);
                 }
             }
             catch (Exception ex)
@@ -794,34 +778,6 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             {
                 return false;
             }
-        }
-
-        private static string? ResolveFfprobePath()
-        {
-            string binaryName = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
-            var baseDir = AppContext.BaseDirectory;
-            string[] directCandidates = {
-                Path.Combine(baseDir, "Features", "ExtractorAdvanced", binaryName),
-                Path.Combine(baseDir, "Features", "Extractor", binaryName),
-                Path.Combine(baseDir, "Features", "Extractor", "Tools", "Win", binaryName),
-                Path.Combine(baseDir, "Tools", "Win", binaryName),
-                Path.Combine(baseDir, binaryName),
-                Path.Combine(baseDir, "..", "..", "..", "Tools", "Win", binaryName),
-                Path.Combine(baseDir, "..", "..", "..", "..", "Features", "ExtractorAdvanced", "ITB-SCREEN-RECORDER.Features.ExtractorAdvanced", "Tools", "Win", binaryName),
-                Path.Combine(baseDir, "..", "..", "..", "..", "Features", "Extractor", "ITB-SCREEN-RECORDER.Features.Extractor", "Tools", "Win", binaryName)
-            };
-
-            foreach (var path in directCandidates)
-            {
-                try
-                {
-                    var full = Path.GetFullPath(path);
-                    if (File.Exists(full)) return full;
-                }
-                catch { }
-            }
-
-            return binaryName;
         }
 
         private void TriggerCatalogSelfHeal()

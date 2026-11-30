@@ -3,7 +3,6 @@
 // ==========================================
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -13,6 +12,8 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ITB_SCREEN_RECORDER.Core.Contracts.Keystroke;
+using ITB_SCREEN_RECORDER.Core.Media.Contracts;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
 using ITB_SCREEN_RECORDER.Features.Extractor.Services;
 using ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Models;
@@ -28,11 +29,12 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
         private readonly IVideoMetadataService _metadataService;
         private readonly ISynchronizationPlanBuilder _planBuilder;
         private readonly ISynchronizedTrackCutter _trackCutter;
-        private readonly IMediaProbeService _mediaProbeService;
+        private readonly ITB_SCREEN_RECORDER.Features.Extractor.Services.IMediaProbeService _mediaProbeService;
         private readonly ILogger<AdvancedExtractorService> _advancedLogger;
         private readonly ExtractorOptions _extractorOptions;
         private readonly IMemoryCache? _memoryCache;
         private readonly IFfmpegBinaryResolver _binaryResolver;
+        private readonly FfmpegInProcessFrameExtractor _frameExtractor = new();
         private static readonly SemaphoreSlim _visualThrottle = new(4, 4);
         private static readonly SemaphoreSlim _waveformThrottle = new(2, 2);
 
@@ -45,7 +47,7 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
             IVideoMetadataService metadataService,
             ISynchronizationPlanBuilder planBuilder,
             ISynchronizedTrackCutter trackCutter,
-            IMediaProbeService mediaProbeService,
+            ITB_SCREEN_RECORDER.Features.Extractor.Services.IMediaProbeService mediaProbeService,
             ILogger<AdvancedExtractorService> logger,
             IMemoryCache? memoryCache = null,
             IKeystrokeSrtGenerator? srtGenerator = null,
@@ -67,9 +69,6 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 LoggerFactory.Create(b => { }).CreateLogger<AdvancedFfmpegBinaryResolver>());
         }
 
-        public new string ResolveFfmpegBinary() => _binaryResolver.ResolveFfmpeg();
-        public string ResolveFfprobeBinary() => _binaryResolver.ResolveFfprobe();
-
         public string GetOptimalVideoEncoderArgs(bool zeroLatency = false) =>
             _binaryResolver.GetOptimalVideoEncoderArgs(zeroLatency);
 
@@ -81,7 +80,7 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
             _mediaProbeService.GetOrProbeStationMetadataAsync(hostname, startUtc, endUtc, ct);
 
         public Task<StreamMetadataDto> GetStreamMetadataAsync(string hostname, long epochMs, CancellationToken ct = default) =>
-            _metadataService.GetStreamMetadataAsync(hostname, epochMs, ResolveFfprobeBinary(), ct);
+            _metadataService.GetStreamMetadataAsync(hostname, epochMs, string.Empty, ct);
 
         public SynchronizationPlan BuildSynchronizationPlan(
             List<string> stationIds,
@@ -132,11 +131,9 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 .ThenBy(c => Math.Abs((c.StartUtc + (c.Duration / 2) - targetUtc).TotalSeconds))
                 .ToList();
 
-            string ffmpegPath = ResolveFfmpegBinary();
-
             if (candidates.Count == 0)
             {
-                byte[] noSignal = await _patternService.GetOrCreateNoSignalFrameAsync(ffmpegPath, ct);
+                byte[] noSignal = await _patternService.GetOrCreateNoSignalFrameAsync(string.Empty, ct);
                 return (noSignal != null && noSignal.Length > 0) ? new MemoryStream(noSignal) : Stream.Null;
             }
 
@@ -156,7 +153,7 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                     seekOffset = Math.Min(0.25, maxSafeOffset);
                 }
 
-                byte[]? frameData = await ExtractKeyframeDirectAsync(ffmpegPath, chunk.FullPath, seekOffset, ct);
+                byte[]? frameData = await _frameExtractor.ExtractFrameAsync(chunk.FullPath, seekOffset, ct);
 
                 // Black frame detection: blank/black 1080p/2K/4K JPEG frames typically weigh <24KB.
                 // If frame size is below 28KB, perform a second probe slightly forward to extract active content
@@ -165,7 +162,7 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                     double retryOffset = Math.Min(seekOffset + 0.4, maxSafeOffset);
                     if (retryOffset > seekOffset)
                     {
-                        byte[]? retryData = await ExtractKeyframeDirectAsync(ffmpegPath, chunk.FullPath, retryOffset, ct);
+                        byte[]? retryData = await _frameExtractor.ExtractFrameAsync(chunk.FullPath, retryOffset, ct);
                         if (retryData != null && retryData.Length > frameData.Length)
                         {
                             frameData = retryData;
@@ -180,7 +177,7 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 }
             }
 
-            byte[] fallback = await _patternService.GetOrCreateNoSignalFrameAsync(ffmpegPath, ct);
+            byte[] fallback = await _patternService.GetOrCreateNoSignalFrameAsync(string.Empty, ct);
             return new MemoryStream(fallback);
         }
 
@@ -219,8 +216,6 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
             {
                 chunks = chunks.Where(c => string.Equals(c.DisplayId, cleanDisplay, StringComparison.OrdinalIgnoreCase)).ToList();
             }
-            string ffmpegPath = ResolveFfmpegBinary();
-
             var candidateChunks = chunks
                 .Where(c => !string.IsNullOrEmpty(c.FullPath) && File.Exists(c.FullPath))
                 .OrderByDescending(c => c.StartUtc <= startUtc && startUtc <= c.EndUtc)
@@ -278,92 +273,38 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                 double targetSpan = Math.Min(availableDuration, Math.Min(tileSpan, 18.0));
                 double intervalSeconds = Math.Max(0.05, targetSpan / frameCount);
 
-                string filter = $"fps=1/{intervalSeconds.ToString("0.000", CultureInfo.InvariantCulture)},scale={tileWidth}:{tileHeight},tile={frameCount}x1";
-
-                using var memoryStream = new MemoryStream(65536);
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = $"-nostdin -loglevel error -noautorotate -fflags +nobuffer+fastseek -probesize 1000000 -analyzeduration 1000000 " +
-                                $"-ss {offsetSeconds.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                $"-t {targetSpan.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                $"-i \"{sampleChunk.FullPath.Replace('\\', '/')}\" " +
-                                $"-vf \"{filter}\" -an -sn -dn -threads 2 -frames:v 1 -q:v 2 -f image2pipe -vcodec mjpeg pipe:1",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = false,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 linkedCts.CancelAfter(TimeSpan.FromSeconds(5));
-
                 await _visualThrottle.WaitAsync(linkedCts.Token);
-                using var process = new Process { StartInfo = startInfo };
-
                 try
                 {
-                    process.Start();
-                    using var reg = linkedCts.Token.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
-
-                    await process.StandardOutput.BaseStream.CopyToAsync(memoryStream, 16384, linkedCts.Token);
-                    await process.WaitForExitAsync(linkedCts.Token);
-
-                    // Verify non-empty tile (blank black tile typically weighs less than 1.5KB)
-                    if (memoryStream.Length > 2000)
+                    byte[]? frame = await _frameExtractor.ExtractFrameAsync(sampleChunk.FullPath, offsetSeconds, linkedCts.Token);
+                    if (frame != null && frame.Length > 0)
                     {
-                        byte[] sheetBytes = memoryStream.ToArray();
-                        _memoryCache?.Set(sheetCacheKey, sheetBytes, TimeSpan.FromMinutes(60));
-                        return new MemoryStream(sheetBytes);
+                        _memoryCache?.Set(sheetCacheKey, frame, TimeSpan.FromMinutes(60));
+                        return new MemoryStream(frame);
                     }
                 }
                 catch { }
-                finally
-                {
-                    _visualThrottle.Release();
-                }
+                finally { _visualThrottle.Release(); }
             }
 
-            byte[] fallbackTile = await _patternService.GetOrCreateBlackTileAsync(ffmpegPath, tileWidth, tileHeight, frameCount, ct);
+            byte[] fallbackTile = await _patternService.GetOrCreateBlackTileAsync(string.Empty, tileWidth, tileHeight, frameCount, ct);
             return new MemoryStream(fallbackTile);
         }
 
         private async Task<byte[]?> ExtractKeyframeDirectAsync(
-            string ffmpegPath,
             string inputPath,
             double offsetSeconds,
             CancellationToken ct)
         {
-            using var memoryStream = new MemoryStream(32768);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             linkedCts.CancelAfter(TimeSpan.FromSeconds(4));
 
             await _visualThrottle.WaitAsync(linkedCts.Token);
             try
             {
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = $"-nostdin -loglevel error -noautorotate -fflags +nobuffer+fastseek -probesize 131072 -analyzeduration 200000 " +
-                                $"-ss {offsetSeconds.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                $"-i \"{inputPath.Replace('\\', '/')}\" -an -sn -dn -threads 2 -frames:v 1 -q:v 1 -f image2pipe -vcodec mjpeg pipe:1",
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = false,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-
-                using var process = new Process { StartInfo = startInfo };
-                process.Start();
-
-                using var reg = linkedCts.Token.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
-                await process.StandardOutput.BaseStream.CopyToAsync(memoryStream, 8192, linkedCts.Token);
-                await process.WaitForExitAsync(linkedCts.Token);
-
-                if (memoryStream.Length > 0)
-                {
-                    return memoryStream.ToArray();
-                }
+                return await _frameExtractor.ExtractFrameAsync(inputPath, offsetSeconds, linkedCts.Token);
             }
             catch { }
             finally
@@ -435,8 +376,6 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                     return peaks;
                 }
 
-                string ffmpegPath = ResolveFfmpegBinary();
-
                 // Cap target chunks to at most 6 evenly distributed chunks to prevent spawning dozens of FFmpeg processes
                 List<RecordingChunkMetadata> targetChunks;
                 if (audioChunks.Count <= 6)
@@ -467,57 +406,40 @@ namespace ITB_SCREEN_RECORDER.Features.ExtractorAdvanced.Services
                     double sampleDur = Math.Min(dur, 15.0);
                     double seekOffset = Math.Max(0, (oStart - chunk.StartUtc).TotalSeconds);
 
-                    var startInfo = new ProcessStartInfo
-                    {
-                        FileName = ffmpegPath,
-                        Arguments = $"-nostdin -loglevel error -fflags +nobuffer+fastseek -probesize 262144 -analyzeduration 262144 " +
-                                    $"-ss {seekOffset.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                    $"-t {sampleDur.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                                    $"-i \"{chunk.FullPath.Replace('\\', '/')}\" " +
-                                    $"-vn -sn -dn -ac 1 -ar 1000 -f s16le pipe:1",
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = false,
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-
                     using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     linkedCts.CancelAfter(TimeSpan.FromSeconds(3));
 
-                    try
+                    // 1. In-process native audio decoding via Core.Media
+                    if (FfmpegNativeResolver.IsAvailable || FfmpegNativeResolver.EnsureInitialized())
                     {
-                        using var process = new Process { StartInfo = startInfo };
-                        process.Start();
-                        using var reg = linkedCts.Token.Register(() => { try { if (!process.HasExited) process.Kill(true); } catch { } });
-
-                        byte[] buffer = new byte[2000];
-                        int bytesRead;
-                        long totalSamplesRead = 0;
-                        double chunkBaseRelSec = (oStart - startUtc).TotalSeconds;
-
-                        while ((bytesRead = await process.StandardOutput.BaseStream.ReadAsync(buffer.AsMemory(0, buffer.Length), linkedCts.Token)) > 0)
+                        try
                         {
-                            int sampleCount = bytesRead / 2;
-                            for (int i = 0; i < sampleCount; i++)
+                            var decoder = new FfmpegInProcessAudioDecoder();
+                            short[] samples = await decoder.DecodeAudioSamplesAsync(chunk.FullPath, seekOffset, sampleDur, 1000, 1, linkedCts.Token);
+                            if (samples.Length > 0)
                             {
-                                short sampleVal = BitConverter.ToInt16(buffer, i * 2);
-                                double sampleRelSec = chunkBaseRelSec + ((totalSamplesRead + i) / 1000.0);
-                                int pIdx = (int)Math.Clamp(Math.Floor((sampleRelSec / totalSeconds) * points), 0, points - 1);
-                                float amp = Math.Abs(sampleVal) / 32768.0f;
-                                if (amp > peaks[pIdx])
+                                double chunkBaseRelSec = (oStart - startUtc).TotalSeconds;
+                                for (int i = 0; i < samples.Length; i++)
                                 {
-                                    peaks[pIdx] = amp;
+                                    short sampleVal = samples[i];
+                                    double sampleRelSec = chunkBaseRelSec + (i / 1000.0);
+                                    int pIdx = (int)Math.Clamp(Math.Floor((sampleRelSec / totalSeconds) * points), 0, points - 1);
+                                    float amp = Math.Abs(sampleVal) / 32768.0f;
+                                    if (amp > peaks[pIdx])
+                                    {
+                                        peaks[pIdx] = amp;
+                                    }
                                 }
+                                continue;
                             }
-                            totalSamplesRead += sampleCount;
                         }
+                        catch
+                        {
+                    // Native decoding failed for this chunk; retain the accumulated native result.
+                        }
+                    }
 
-                        await process.WaitForExitAsync(linkedCts.Token);
-                    }
-                    catch
-                    {
-                        // Proceed across surviving audio chunks
-                    }
+                    // The native decoder is authoritative. Failed chunks remain silent rather than invoking a process fallback.
                 }
 
                 float maxPeak = 0;

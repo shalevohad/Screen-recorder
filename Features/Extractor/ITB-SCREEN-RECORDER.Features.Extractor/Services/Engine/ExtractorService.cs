@@ -3,7 +3,6 @@
 // ==========================================
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Formats.Tar;
 using System.Globalization;
 using System.IO;
@@ -15,7 +14,9 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using ITB_SCREEN_RECORDER.Core.Contracts.Keystroke;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
 using ITB_SCREEN_RECORDER.Core.Contracts.Topology;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using ITB_SCREEN_RECORDER.Features.Extractor.Models;
 
 namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
@@ -56,8 +57,8 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             _trackCutter = trackCutter;
             _planBuilder = planBuilder;
 
-            int maxConcurrency = _options.MaxConcurrentFfmpegProcesses > 0
-                ? _options.MaxConcurrentFfmpegProcesses
+            int maxConcurrency = _options.MaxConcurrentMediaOperations > 0
+                ? _options.MaxConcurrentMediaOperations
                 : 2;
             _concurrencyThrottle = new SemaphoreSlim(maxConcurrency, maxConcurrency);
 
@@ -460,40 +461,18 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             }
 
             string concatManifest = await _storageScanner.BuildConcatManifestAsync(chunks, startUtc, endUtc);
-            string tempManifestPath = Path.Combine(Path.GetTempPath(), $"cut_{stationId}_{Guid.NewGuid():N}.txt");
-            await File.WriteAllTextAsync(tempManifestPath, concatManifest, new UTF8Encoding(false), ct);
-
             string outputFileName = $"CUT_{stationId}_{startUtc:yyyyMMdd_HHmmss}_{endUtc:HHmmss}.mp4";
             string outputPath = Path.Combine(exportDir, outputFileName);
             double durationSeconds = (endUtc - startUtc).TotalSeconds;
-            string ffmpegPath = ResolveFfmpegBinary();
-
-            string arguments = $"-f concat -safe 0 -i \"{tempManifestPath.Replace('\\', '/')}\" " +
-                               $"-t {durationSeconds.ToString("0.000", CultureInfo.InvariantCulture)} " +
-                               $"-c:v libx264 -preset veryfast -crf 20 -c:a aac -b:a 128k -movflags +faststart -y \"{outputPath.Replace('\\', '/')}\"";
 
             await _concurrencyThrottle.WaitAsync(ct);
-            using var process = new Process
-            {
-                StartInfo = new ProcessStartInfo
-                {
-                    FileName = ffmpegPath,
-                    Arguments = arguments,
-                    RedirectStandardError = true,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                }
-            };
-
             try
             {
-                process.Start();
-                string errorOutput = await process.StandardError.ReadToEndAsync(ct);
-                await process.WaitForExitAsync(ct);
-
-                if (process.ExitCode != 0)
+                IMediaCompositionEngine pipeline = new FfmpegInProcessPipeline();
+                bool ok = await pipeline.ConcatManifestToFileAsync(concatManifest, outputPath, durationSeconds, "libx264", ct).ConfigureAwait(false);
+                if (!ok)
                 {
-                    throw new InvalidOperationException($"FFmpeg export failed with exit code {process.ExitCode}: {errorOutput}");
+                    throw new InvalidOperationException("Native in-process FFmpeg export failed.");
                 }
 
                 return outputPath;
@@ -501,18 +480,7 @@ namespace ITB_SCREEN_RECORDER.Features.Extractor.Services
             finally
             {
                 _concurrencyThrottle.Release();
-                if (File.Exists(tempManifestPath)) try { File.Delete(tempManifestPath); } catch { }
             }
-        }
-
-        protected virtual string ResolveFfmpegBinary()
-        {
-            string binaryName = OperatingSystem.IsWindows() ? "ffmpeg.exe" : "ffmpeg";
-            if (!string.IsNullOrWhiteSpace(_options.FfmpegPath) && File.Exists(_options.FfmpegPath))
-            {
-                return _options.FfmpegPath;
-            }
-            return binaryName;
         }
     }
 }

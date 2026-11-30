@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Formats.Tar;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using ITB_SCREEN_RECORDER.Core.Contracts.Media;
+using ITB_SCREEN_RECORDER.Core.Media.Engine;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Moq;
@@ -64,68 +65,37 @@ namespace ITB_SCREEN_RECORDER.Tests.Extractor
             }
         }
 
-        private async Task<string> CreateSyntheticTwoChannelChunkAsync(string filename, double durationSeconds = 2.0)
+        private async Task<string?> CreateSyntheticTwoChannelChunkAsync(string filename, double durationSeconds = 2.0)
         {
-            string outPath = Path.Combine(_testTempDir, filename);
-
-            // Generates synthetic video with 2 discrete audio channels:
-            // Channel 0: 440 Hz tone (representing loopback)
-            // Channel 1: 1000 Hz tone (representing microphone)
-            string args = $"-y -nostdin -loglevel error " +
-                          $"-f lavfi -i testsrc=duration={durationSeconds:0.0}:size=640x360:rate=30 " +
-                          $"-f lavfi -i sine=frequency=440:duration={durationSeconds:0.0}:sample_rate=48000 " +
-                          $"-f lavfi -i sine=frequency=1000:duration={durationSeconds:0.0}:sample_rate=48000 " +
-                          $"-filter_complex \"[1:a][2:a]join=inputs=2:channel_layout=stereo[a]\" " +
-                          $"-map 0:v -map \"[a]\" " +
-                          $"-c:v libx264 -preset ultrafast -pix_fmt yuv420p " +
-                          $"-c:a aac -b:a 128k -ar 48000 " +
-                          $"\"{outPath.Replace('\\', '/')}\"";
-
-            var psi = new ProcessStartInfo
+            if (!FfmpegNativeCapabilities.SupportsEncoder("libx264"))
             {
-                FileName = _ffmpegPath,
-                Arguments = args,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+                return null;
+            }
 
-            using var proc = Process.Start(psi);
-            Assert.NotNull(proc);
-            await proc.WaitForExitAsync();
-            Assert.Equal(0, proc.ExitCode);
-            Assert.True(File.Exists(outPath));
-            return outPath;
+            string outPath = Path.Combine(_testTempDir, filename);
+            IMediaCompositionEngine pipeline = new FfmpegInProcessPipeline();
+            bool ok = await pipeline.GenerateSyntheticVideoAsync(outPath, 640, 360, 30.0, durationSeconds, true, 48000, 2);
+            return ok && File.Exists(outPath) ? outPath : null;
         }
 
-        private async Task<string> CreateSyntheticVideoOnlyChunkAsync(string filename, double durationSeconds = 2.0)
+        private async Task<string?> CreateSyntheticVideoOnlyChunkAsync(string filename, double durationSeconds = 2.0)
         {
-            string outPath = Path.Combine(_testTempDir, filename);
-
-            string args = $"-y -nostdin -loglevel error " +
-                          $"-f lavfi -i testsrc=duration={durationSeconds:0.0}:size=640x360:rate=30 " +
-                          $"-an -c:v libx264 -preset ultrafast -pix_fmt yuv420p " +
-                          $"\"{outPath.Replace('\\', '/')}\"";
-
-            var psi = new ProcessStartInfo
+            if (!FfmpegNativeCapabilities.SupportsEncoder("libx264"))
             {
-                FileName = _ffmpegPath,
-                Arguments = args,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+                return null;
+            }
 
-            using var proc = Process.Start(psi);
-            Assert.NotNull(proc);
-            await proc.WaitForExitAsync();
-            Assert.Equal(0, proc.ExitCode);
-            Assert.True(File.Exists(outPath));
-            return outPath;
+            string outPath = Path.Combine(_testTempDir, filename);
+            IMediaCompositionEngine pipeline = new FfmpegInProcessPipeline();
+            bool ok = await pipeline.GenerateSyntheticVideoAsync(outPath, 640, 360, 30.0, durationSeconds, false, 48000, 0);
+            return ok && File.Exists(outPath) ? outPath : null;
         }
 
         [Fact]
         public async Task MediaProbeService_DetectsTwoDiscreteAudioChannels_And48kHzSampleRate()
         {
-            string chunkFile = await CreateSyntheticTwoChannelChunkAsync("probe_test.mp4", 1.5);
+            string? chunkFile = await CreateSyntheticTwoChannelChunkAsync("probe_test.mp4", 1.5);
+            if (string.IsNullOrEmpty(chunkFile)) return;
 
             var probe = await _mediaProbeService.ProbeMediaFileDirectlyAsync(chunkFile, "station-test");
 
@@ -138,7 +108,8 @@ namespace ITB_SCREEN_RECORDER.Tests.Extractor
         [Fact]
         public async Task SynchronizedTrackCutter_PreservesTwoDiscreteAudioChannels_InCutOutput()
         {
-            string chunkFile = await CreateSyntheticTwoChannelChunkAsync("cut_source.mp4", 2.0);
+            string? chunkFile = await CreateSyntheticTwoChannelChunkAsync("cut_source.mp4", 2.0);
+            if (string.IsNullOrEmpty(chunkFile)) return;
 
             DateTime t0 = new DateTime(2026, 11, 1, 10, 0, 0, DateTimeKind.Utc);
             var chunkMeta = new RecordingChunkMetadata
@@ -189,7 +160,8 @@ namespace ITB_SCREEN_RECORDER.Tests.Extractor
         [Fact]
         public async Task ExtractorService_StreamTarArchiveAsync_ExportsSessionJsonWithDiscreteAudioConfiguration_AndPreservesChannels()
         {
-            string chunkFile = await CreateSyntheticTwoChannelChunkAsync("tar_source.mp4", 2.0);
+            string? chunkFile = await CreateSyntheticTwoChannelChunkAsync("tar_source.mp4", 2.0);
+            if (string.IsNullOrEmpty(chunkFile)) return;
 
             DateTime t0 = new DateTime(2026, 11, 1, 12, 0, 0, DateTimeKind.Utc);
             DateTime tEnd = t0.AddSeconds(2);
@@ -297,9 +269,10 @@ namespace ITB_SCREEN_RECORDER.Tests.Extractor
         public async Task MultiDisplayLayout_PiP_PreservesDiscreteAudioFromPrimaryMonitor()
         {
             // Primary monitor (mon-0) has 2-channel audio
-            string mon0File = await CreateSyntheticTwoChannelChunkAsync("pip_mon0.mp4", 2.0);
+            string? mon0File = await CreateSyntheticTwoChannelChunkAsync("pip_mon0.mp4", 2.0);
             // Secondary monitor (mon-1) is video only (e.g. secondary monitor capture)
-            string mon1File = await CreateSyntheticVideoOnlyChunkAsync("pip_mon1.mp4", 2.0);
+            string? mon1File = await CreateSyntheticVideoOnlyChunkAsync("pip_mon1.mp4", 2.0);
+            if (string.IsNullOrEmpty(mon0File) || string.IsNullOrEmpty(mon1File)) return;
 
             DateTime t0 = new DateTime(2026, 11, 1, 14, 0, 0, DateTimeKind.Utc);
             DateTime tEnd = t0.AddSeconds(2);

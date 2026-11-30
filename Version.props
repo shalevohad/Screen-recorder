@@ -1,0 +1,11 @@
+<Project>
+  <PropertyGroup>
+    <!-- Single Source of Truth for ITB-SCREEN-RECORDER System Version -->
+    <SystemVersion Condition="'$(SystemVersion)' == ''">1.0.71</SystemVersion>
+    <Version Condition="'$(Version)' == '' or '$(Version)' == '1.0.0'">$(SystemVersion)</Version>
+    <PackageVersion>$(Version)</PackageVersion>
+    <InformationalVersion>$(Version)</InformationalVersion>
+    <AssemblyVersion>$([System.Text.RegularExpressions.Regex]::Match('$(Version)', '^\d+\.\d+\.\d+').Value).0</AssemblyVersion>
+    <FileVersion>$([System.Text.RegularExpressions.Regex]::Match('$(Version)', '^\d+\.\d+\.\d+').Value).0</FileVersion>
+  </PropertyGroup>
+</Project>

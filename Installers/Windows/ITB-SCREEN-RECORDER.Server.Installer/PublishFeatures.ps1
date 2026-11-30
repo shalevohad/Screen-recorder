@@ -3,7 +3,8 @@
     [Parameter(Mandatory=$true)][string]$StagingDir,
     [Parameter(Mandatory=$true)][string]$Configuration,
     [string]$Runtime = 'win-x64',
-    [string[]]$SelectedFeatures = @()
+    [string[]]$SelectedFeatures = @(),
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -46,11 +47,18 @@ foreach ($dir in $featureDirs) {
         Write-Host "==> Publishing Feature: $featureName [$Runtime]"
 
         # פרסום הפיצ'ר דינמית
-        dotnet publish $proj.FullName `
-            -c $Configuration `
-            -r $Runtime `
-            --no-self-contained `
-            -o $targetOutDir
+        $publishArgs = @(
+            $proj.FullName,
+            '-c', $Configuration,
+            '-r', $Runtime,
+            '--no-self-contained',
+            '-p:AppendRuntimeIdentifierToOutputPath=true',
+            '-o', $targetOutDir
+        )
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            $publishArgs += "-p:Version=$Version"
+        }
+        dotnet publish @publishArgs
 
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Failed to publish feature '$featureName' for runtime '$Runtime'."
