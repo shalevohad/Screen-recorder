@@ -5697,8 +5697,9 @@ To eliminate all remaining external `ffmpeg.exe` / `ffprobe.exe` binary discover
    - Gated Linux `.run` installer packaging targets (`Agent.Linux.Installer.csproj`, `Server.Linux.Installer.csproj`) to Linux runners (or explicit `-p:BuildLinuxInstaller=true`) and enforced `-p:AppendRuntimeIdentifierToOutputPath=true` in cross-RID `dotnet publish` invocations so Linux publishes never overwrite Windows `net8.0` assemblies.
    - Added solution project dependencies in `ITB-Screen-Recorder.sln` and aligned MSBuild property propagation in `Server.csproj` to prevent parallel `rpswa.dswa.cache.json` and `Core.dll` file locks.
    - Hardened `.github/workflows/` (`pr-validation.yml`, `security-audit.yml`, `dotnet-build-test.yml`, `release.yml`) to use the native in-process FFmpeg pipeline (removing external `ffmpeg`/`ffprobe` downloads), validate `.wixproj` packages natively, and invoke the official `SocketDev/action@v1`.
-2. **Release `v1.0.72`**:
+2. **Release `v1.0.72` & Legacy Tooling Purge**:
    - Bumped `<SystemVersion>` in `Version.props` to `1.0.72`, synchronized all 8 JSON manifests, verified all .NET and Node suites, and released tag `v1.0.72`.
+   - Physically purged all obsolete external CLI media binaries (`ffmpeg.exe`, `ffprobe.exe`, `ffmpeg`, `ffprobe`) and empty `Tools/` directories from `AgentWorker`, `Extractor`, `ExtractorAdvanced`, and `Server/Tools` (retaining only pinned `MediaMTX` and VC++ runtime files), removed obsolete `Tools\Win`/`Tools\Linux` copy items from `Extractor.csproj` and `ExtractorAdvanced.csproj`, removed the unused `FFMpegCore` CLI wrapper package from `AgentWorker.csproj`, and patched transitive dev dependency `cross-spawn` (`GHSA-ghv9-86vm-4v8m`) in `ClientApp` and `ExtractorAdvanced/Client`.
 
 ---
 

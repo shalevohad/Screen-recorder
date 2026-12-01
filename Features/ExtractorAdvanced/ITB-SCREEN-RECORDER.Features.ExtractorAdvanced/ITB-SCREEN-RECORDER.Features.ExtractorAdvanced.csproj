@@ -72,8 +72,6 @@
 		<Folder Include="Client\src\components\TopScopeBar\" />
 		<Folder Include="Client\src\components\UI\Tactical24HClockPicker\" />
 		<Folder Include="Client\src\components\Viewport\utils\" />
-		<Folder Include="Tools\Linux\" />
-		<Folder Include="Tools\Win\" />
 		<Folder Include="Client\public\assets\" />
 	</ItemGroup>
 
