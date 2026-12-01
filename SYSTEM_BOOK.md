@@ -5703,7 +5703,7 @@ To eliminate all remaining external `ffmpeg.exe` / `ffprobe.exe` binary discover
 
 ---
 
-## 84. Native FFmpeg 7.1.3 Runtime Bundling, In-Process RTMPS Encoder Hardening & UDP/WASAPI Resilience Fixes (2026-12-01)
+## 84. Native FFmpeg 7.1.3 Runtime Bundling, In-Process RTMPS Encoder Hardening & UDP/WASAPI Resilience Fixes — Release `v1.0.73` (2026-12-01)
 
 ### 84.1 Root Causes Resolved
 1. **`FFMpeg.runtime 7.1.3` Native Shared Libraries (`Core.csproj`, `FfmpegNativeResolver.cs`)**:
