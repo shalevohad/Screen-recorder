@@ -43,34 +43,48 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                     string baseDir = AppContext.BaseDirectory;
                     string rid = OperatingSystem.IsWindows() ? "win-x64" : "linux-x64";
                     string toolsSubdir = OperatingSystem.IsWindows() ? "Win" : "Linux";
+                    string sentinelLib = OperatingSystem.IsWindows() ? "avcodec-61.dll" : "libavcodec.so.61";
 
                     string[] probeDirectories =
                     {
                         baseDir,
                         Path.Combine(baseDir, "runtimes", rid, "native"),
-                        Path.Combine(baseDir, "..", "..", "..", "..", "Tools", toolsSubdir),
+                        Path.Combine(baseDir, "bin", rid),
                         Path.Combine(baseDir, "Tools", toolsSubdir),
-                        Path.Combine(baseDir, "bin", rid)
+                        Path.Combine(baseDir, "..", "..", "..", "..", "Tools", toolsSubdir)
                     };
 
+                    string? resolvedDir = null;
                     foreach (var dir in probeDirectories)
                     {
-                        if (Directory.Exists(dir))
+                        if (Directory.Exists(dir) && File.Exists(Path.Combine(dir, sentinelLib)))
                         {
-                            ffmpeg.RootPath = Path.GetFullPath(dir);
-                            ResolvedNativePath = ffmpeg.RootPath;
-                            Logger.Info($"[FFMPEG-RESOLVER] Set FFmpeg native root path: {ResolvedNativePath}");
+                            resolvedDir = Path.GetFullPath(dir);
                             break;
                         }
+                    }
+
+                    if (resolvedDir != null)
+                    {
+                        ffmpeg.RootPath = resolvedDir;
+                        ResolvedNativePath = resolvedDir;
+                        Logger.Info($"[FFMPEG-RESOLVER] Resolved native FFmpeg libraries ({sentinelLib}) at: {ResolvedNativePath}");
+                    }
+                    else
+                    {
+                        ffmpeg.RootPath = Path.GetFullPath(baseDir);
+                        ResolvedNativePath = ffmpeg.RootPath;
+                        Logger.Warn($"[FFMPEG-RESOLVER] Sentinel library '{sentinelLib}' not found in probe directories. Using base directory: {ResolvedNativePath}");
                     }
 
                     unsafe
                     {
                         ffmpeg.avformat_network_init();
+                        string? ver = ffmpeg.av_version_info();
+                        Logger.Info($"[FFMPEG-RESOLVER] Native FFmpeg network subsystem initialized (version: {ver ?? "unknown"}).");
                     }
 
                     IsAvailable = true;
-                    Logger.Info("[FFMPEG-RESOLVER] Native FFmpeg network subsystem successfully initialized.");
                 }
                 catch (Exception ex)
                 {

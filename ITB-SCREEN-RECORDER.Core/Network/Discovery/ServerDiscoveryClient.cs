@@ -65,6 +65,17 @@ namespace ITB_SCREEN_RECORDER.Core.Network.Discovery
             using var udpClient = new UdpClient();
             try
             {
+                // Disable Windows Winsock SIO_UDP_CONNRESET so unreachable loopback probes do not trigger WSAECONNRESET (10054).
+                if (OperatingSystem.IsWindows())
+                {
+                    try
+                    {
+                        const int SIO_UDP_CONNRESET = -1744830452;
+                        udpClient.Client.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
+                    }
+                    catch { /* Best-effort on restricted socket stacks */ }
+                }
+
                 // Allow broadcasting and set multicast TTL to allow crossing local routers if configured
                 udpClient.EnableBroadcast = true;
                 try
@@ -155,6 +166,10 @@ namespace ITB_SCREEN_RECORDER.Core.Network.Discovery
                         catch (OperationCanceledException)
                         {
                             break;
+                        }
+                        catch (SocketException sockEx) when (sockEx.SocketErrorCode == SocketError.ConnectionReset)
+                        {
+                            continue;
                         }
                         catch (Exception ex)
                         {

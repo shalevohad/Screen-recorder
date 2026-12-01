@@ -2,6 +2,7 @@
 // File: ITB-SCREEN-RECORDER.Core/Media/Engine/FfmpegInProcessEncoder.cs
 // ==========================================
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -33,12 +34,20 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
         private SwrContext* _swrContext;
 
         private AVFrame* _encodedVideoFrame;
+        private AVFrame* _encodedAudioFrame;
+        private AVAudioFifo* _audioFifo;
 
         private AVPacket* _videoPacket;
         private AVPacket* _audioPacket;
 
+        private int _srcWidth = 0;
+        private int _srcHeight = 0;
+        private int _inAudioSampleRate = 48000;
+        private int _audioFrameSize = 1024;
         private long _videoFrameIndex = 0;
         private long _audioSampleIndex = 0;
+        private bool _headerWritten = false;
+        private int _audioErrorLogCount = 0;
         private bool _isInitialized = false;
         private bool _isDisposed = false;
 
@@ -75,6 +84,17 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                     {
                         Logger.Info($"[INPROCESS-ENCODER] Starting in-process media stream to: {destinationUrl} ({videoWidth}x{videoHeight} @ {targetFps}fps)");
 
+                        if (!FfmpegNativeResolver.EnsureInitialized())
+                        {
+                            Logger.Error("[INPROCESS-ENCODER] Native FFmpeg libraries failed to initialize.");
+                            return false;
+                        }
+
+                        _srcWidth = videoWidth;
+                        _srcHeight = videoHeight;
+                        int encWidth = Math.Max(2, videoWidth & ~1);
+                        int encHeight = Math.Max(2, videoHeight & ~1);
+
                         // 1. Allocate Output Format Context (FLV for RTMP, MP4 for local buffer)
                         string formatName = destinationUrl.StartsWith("rtmp://", StringComparison.OrdinalIgnoreCase) ||
                                            destinationUrl.StartsWith("rtmps://", StringComparison.OrdinalIgnoreCase)
@@ -86,26 +106,20 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                             int ret = ffmpeg.avformat_alloc_output_context2(fmtCtxPtr, null, formatName, destinationUrl);
                             if (ret < 0 || _formatContext == null)
                             {
-                                Logger.Error($"[INPROCESS-ENCODER] Failed to allocate format context for format '{formatName}'. Error code: {ret}");
+                                Logger.Error($"[INPROCESS-ENCODER] Failed to allocate format context for format '{formatName}': {FormatAvError(ret)}");
                                 return false;
                             }
                         }
 
-                        // 2. Setup Video Stream & Codec Context
+                        // 2. Setup Video Stream & Codec Context (Tri-Tier Hardware Fallback per Rule 8)
                         int effectiveFps = targetFps > 0 ? targetFps : (_config.TargetFps > 0 ? _config.TargetFps : 30);
-                        string encoderName = ResolveVideoEncoderName(_config.VideoEncoder);
 
-                        AVCodec* videoCodec = ffmpeg.avcodec_find_encoder_by_name(encoderName);
-                        if (videoCodec == null)
+                        long bitrateNum = 4_000_000;
+                        if (!string.IsNullOrWhiteSpace(videoBitrate) && int.TryParse(videoBitrate.TrimEnd('k', 'K', 'm', 'M'), out int parsed))
                         {
-                            Logger.Warn($"[INPROCESS-ENCODER] Preferred video encoder '{encoderName}' not found. Falling back to default H.264 encoder.");
-                            videoCodec = ffmpeg.avcodec_find_encoder(AVCodecID.AV_CODEC_ID_H264);
-                        }
-
-                        if (videoCodec == null)
-                        {
-                            Logger.Error("[INPROCESS-ENCODER] No H.264 video encoder found in native FFmpeg libraries.");
-                            return false;
+                            bitrateNum = videoBitrate.EndsWith("m", StringComparison.OrdinalIgnoreCase)
+                                ? (long)parsed * 1_000_000
+                                : (long)parsed * 1_000;
                         }
 
                         _videoStream = ffmpeg.avformat_new_stream(_formatContext, null);
@@ -115,80 +129,10 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                             return false;
                         }
 
-                        _videoCodecContext = ffmpeg.avcodec_alloc_context3(videoCodec);
-                        if (_videoCodecContext == null)
+                        bool globalHeader = (_formatContext->oformat->flags & ffmpeg.AVFMT_GLOBALHEADER) != 0;
+                        if (!TryOpenVideoEncoder(encWidth, encHeight, effectiveFps, bitrateNum, globalHeader, out string selectedEncoderName))
                         {
-                            Logger.Error("[INPROCESS-ENCODER] Failed to allocate video codec context.");
-                            return false;
-                        }
-
-                        _videoCodecContext->codec_id = videoCodec->id;
-                        _videoCodecContext->codec_type = AVMediaType.AVMEDIA_TYPE_VIDEO;
-                        _videoCodecContext->width = videoWidth;
-                        _videoCodecContext->height = videoHeight;
-                        _videoCodecContext->time_base = new AVRational { num = 1, den = effectiveFps };
-                        _videoCodecContext->framerate = new AVRational { num = effectiveFps, den = 1 };
-                        _videoCodecContext->gop_size = effectiveFps; // 1-second keyframe interval (Rule 1)
-                        _videoCodecContext->keyint_min = effectiveFps;
-                        _videoCodecContext->has_b_frames = 0;
-
-                        // Target bitrate parsing
-                        long bitrateNum = 4_000_000;
-                        if (!string.IsNullOrWhiteSpace(videoBitrate) && int.TryParse(videoBitrate.TrimEnd('k', 'K', 'm', 'M'), out int parsed))
-                        {
-                            bitrateNum = videoBitrate.EndsWith("m", StringComparison.OrdinalIgnoreCase)
-                                ? (long)parsed * 1_000_000
-                                : (long)parsed * 1_000;
-                        }
-                        _videoCodecContext->bit_rate = bitrateNum;
-
-                        // Multi-core CPU utilization: auto-detect and distribute across all logical CPU cores
-                        _videoCodecContext->thread_count = 0;
-                        _videoCodecContext->thread_type = ffmpeg.FF_THREAD_FRAME | ffmpeg.FF_THREAD_SLICE;
-
-                        // Determine pixel format and private options
-                        AVDictionary* videoOptions = null;
-                        if (encoderName.Contains("nvenc", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _videoCodecContext->pix_fmt = AVPixelFormat.AV_PIX_FMT_YUV420P;
-                            ffmpeg.av_dict_set(&videoOptions, "preset", "p2", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "tune", "ll", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "rc", "vbr", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "forced-idr", "1", 0);
-                            // Operational System Priority Invariant:
-                            // Limit NVENC surface buffers to 2 (instead of default 32) and delay to 0.
-                            // This caps recorder VRAM usage to <15MB, reserving GPU VRAM and scheduling bandwidth for Google Chrome.
-                            ffmpeg.av_dict_set(&videoOptions, "surfaces", "2", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "delay", "0", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "gpu", "0", 0);
-                        }
-                        else if (encoderName.Contains("qsv", StringComparison.OrdinalIgnoreCase))
-                        {
-                            _videoCodecContext->pix_fmt = AVPixelFormat.AV_PIX_FMT_NV12;
-                            ffmpeg.av_dict_set(&videoOptions, "preset", "veryfast", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "forced_idr", "1", 0);
-                            // Intel VDENC fixed-function hardware (zero execution-unit contention with Chrome)
-                            ffmpeg.av_dict_set(&videoOptions, "low_power", "1", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "async_depth", "1", 0);
-                        }
-                        else
-                        {
-                            _videoCodecContext->pix_fmt = AVPixelFormat.AV_PIX_FMT_YUV420P;
-                            ffmpeg.av_dict_set(&videoOptions, "preset", "ultrafast", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "tune", "zerolatency", 0);
-                            ffmpeg.av_dict_set(&videoOptions, "threads", "auto", 0);
-                        }
-
-                        if ((_formatContext->oformat->flags & ffmpeg.AVFMT_GLOBALHEADER) != 0)
-                        {
-                            _videoCodecContext->flags |= ffmpeg.AV_CODEC_FLAG_GLOBAL_HEADER;
-                        }
-
-                        int openRet = ffmpeg.avcodec_open2(_videoCodecContext, videoCodec, &videoOptions);
-                        ffmpeg.av_dict_free(&videoOptions);
-                        if (openRet < 0)
-                        {
-                            Logger.Error($"[INPROCESS-ENCODER] Failed to open video codec '{encoderName}'. Error code: {openRet}");
+                            Logger.Error("[INPROCESS-ENCODER] Failed to open any H.264 video encoder (NVENC/QSV/AMF/libx264/fallback).");
                             return false;
                         }
 
@@ -197,8 +141,8 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
 
                         // 3. Setup Software Video Scaler (BGRA -> Target Pixel Format)
                         _swsContext = ffmpeg.sws_getContext(
-                            videoWidth, videoHeight, AVPixelFormat.AV_PIX_FMT_BGRA,
-                            videoWidth, videoHeight, _videoCodecContext->pix_fmt,
+                            _srcWidth, _srcHeight, AVPixelFormat.AV_PIX_FMT_BGRA,
+                            encWidth, encHeight, _videoCodecContext->pix_fmt,
                             ffmpeg.SWS_BILINEAR, null, null, null);
 
                         if (_swsContext == null)
@@ -211,6 +155,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                         HasAudio = audioChannels > 0;
                         if (HasAudio)
                         {
+                            _inAudioSampleRate = audioSampleRate > 0 ? audioSampleRate : 48000;
                             AVCodec* audioCodec = ffmpeg.avcodec_find_encoder(AVCodecID.AV_CODEC_ID_AAC);
                             if (audioCodec != null)
                             {
@@ -219,7 +164,7 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
 
                                 _audioCodecContext->codec_id = AVCodecID.AV_CODEC_ID_AAC;
                                 _audioCodecContext->codec_type = AVMediaType.AVMEDIA_TYPE_AUDIO;
-                                _audioCodecContext->sample_rate = audioSampleRate > 0 ? audioSampleRate : 48000;
+                                _audioCodecContext->sample_rate = _inAudioSampleRate;
                                 _audioCodecContext->sample_fmt = AVSampleFormat.AV_SAMPLE_FMT_FLTP;
                                 _audioCodecContext->bit_rate = 128_000;
                                 _audioCodecContext->time_base = new AVRational { num = 1, den = _audioCodecContext->sample_rate };
@@ -227,15 +172,26 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
 
                                 ffmpeg.av_channel_layout_default(&_audioCodecContext->ch_layout, audioChannels);
 
-                                if ((_formatContext->oformat->flags & ffmpeg.AVFMT_GLOBALHEADER) != 0)
+                                if (globalHeader)
                                 {
                                     _audioCodecContext->flags |= ffmpeg.AV_CODEC_FLAG_GLOBAL_HEADER;
                                 }
 
-                                if (ffmpeg.avcodec_open2(_audioCodecContext, audioCodec, null) == 0)
+                                int audioOpenRet = ffmpeg.avcodec_open2(_audioCodecContext, audioCodec, null);
+                                if (audioOpenRet == 0)
                                 {
                                     ffmpeg.avcodec_parameters_from_context(_audioStream->codecpar, _audioCodecContext);
                                     _audioStream->time_base = _audioCodecContext->time_base;
+
+                                    _audioFrameSize = _audioCodecContext->frame_size > 0 ? _audioCodecContext->frame_size : 1024;
+                                    _audioFifo = ffmpeg.av_audio_fifo_alloc(_audioCodecContext->sample_fmt, _audioCodecContext->ch_layout.nb_channels, _audioFrameSize * 4);
+
+                                    _encodedAudioFrame = ffmpeg.av_frame_alloc();
+                                    _encodedAudioFrame->nb_samples = _audioFrameSize;
+                                    _encodedAudioFrame->format = (int)_audioCodecContext->sample_fmt;
+                                    _encodedAudioFrame->sample_rate = _audioCodecContext->sample_rate;
+                                    ffmpeg.av_channel_layout_copy(&_encodedAudioFrame->ch_layout, &_audioCodecContext->ch_layout);
+                                    ffmpeg.av_frame_get_buffer(_encodedAudioFrame, 0);
 
                                     // Allocate SwrContext for float interleaved -> FLTP planar conversion
                                     AVChannelLayout inLayout;
@@ -245,29 +201,43 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                                     ffmpeg.swr_alloc_set_opts2(
                                         &swr,
                                         &_audioCodecContext->ch_layout, _audioCodecContext->sample_fmt, _audioCodecContext->sample_rate,
-                                        &inLayout, AVSampleFormat.AV_SAMPLE_FMT_FLT, audioSampleRate,
+                                        &inLayout, AVSampleFormat.AV_SAMPLE_FMT_FLT, _inAudioSampleRate,
                                         0, null);
                                     _swrContext = swr;
-                                    ffmpeg.swr_init(_swrContext);
-
-                                    Logger.Info("[INPROCESS-ENCODER] In-process AAC audio encoder initialized.");
+                                    int swrRet = ffmpeg.swr_init(_swrContext);
+                                    if (swrRet < 0 || _audioFifo == null)
+                                    {
+                                        Logger.Warn($"[INPROCESS-ENCODER] Audio resampler/FIFO init failed ({FormatAvError(swrRet)}). Continuing video-only.");
+                                        HasAudio = false;
+                                    }
+                                    else
+                                    {
+                                        Logger.Info("[INPROCESS-ENCODER] In-process AAC audio encoder & FIFO initialized.");
+                                    }
                                 }
                                 else
                                 {
-                                    Logger.Warn("[INPROCESS-ENCODER] Failed to open AAC audio codec.");
+                                    Logger.Warn($"[INPROCESS-ENCODER] Failed to open AAC audio codec: {FormatAvError(audioOpenRet)}");
                                     HasAudio = false;
                                 }
                             }
                         }
 
-                        // 5. Open Destination URL (RTMP/File)
+                        // 5. Open Destination URL (RTMPS/RTMP/File)
                         if ((_formatContext->oformat->flags & ffmpeg.AVFMT_NOFILE) == 0)
                         {
+                            AVDictionary* ioOptions = null;
+                            if (destinationUrl.StartsWith("rtmps://", StringComparison.OrdinalIgnoreCase))
+                            {
+                                ffmpeg.av_dict_set(&ioOptions, "tls_verify", "0", 0);
+                            }
+
                             AVIOContext* pb = null;
-                            int ioRet = ffmpeg.avio_open2(&pb, destinationUrl, ffmpeg.AVIO_FLAG_WRITE, null, null);
+                            int ioRet = ffmpeg.avio_open2(&pb, destinationUrl, ffmpeg.AVIO_FLAG_WRITE, null, &ioOptions);
+                            ffmpeg.av_dict_free(&ioOptions);
                             if (ioRet < 0)
                             {
-                                Logger.Error($"[INPROCESS-ENCODER] Failed to open output URL: {destinationUrl}. Error: {ioRet}");
+                                Logger.Error($"[INPROCESS-ENCODER] Failed to open output URL '{destinationUrl}': {FormatAvError(ioRet)}");
                                 return false;
                             }
                             _formatContext->pb = pb;
@@ -279,12 +249,24 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                         ffmpeg.av_dict_set(&_formatContext->metadata, "hostname", Environment.MachineName, 0);
 
                         // 6. Write Stream Header
-                        int headerRet = ffmpeg.avformat_write_header(_formatContext, null);
+                        AVDictionary* headerOptions = null;
+                        if (formatName == "flv")
+                        {
+                            ffmpeg.av_dict_set(&headerOptions, "flvflags", "no_duration_filesize", 0);
+                        }
+                        else if (formatName == "mp4")
+                        {
+                            ffmpeg.av_dict_set(&headerOptions, "movflags", "+faststart", 0);
+                        }
+
+                        int headerRet = ffmpeg.avformat_write_header(_formatContext, &headerOptions);
+                        ffmpeg.av_dict_free(&headerOptions);
                         if (headerRet < 0)
                         {
-                            Logger.Error($"[INPROCESS-ENCODER] avformat_write_header failed with code: {headerRet}");
+                            Logger.Error($"[INPROCESS-ENCODER] avformat_write_header failed: {FormatAvError(headerRet)}");
                             return false;
                         }
+                        _headerWritten = true;
 
                         // 7. Allocate reusable frames & packets
                         _encodedVideoFrame = ffmpeg.av_frame_alloc();
@@ -300,12 +282,12 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                         _audioSampleIndex = 0;
                         _isInitialized = true;
 
-                        Logger.Info($"[INPROCESS-ENCODER] Pipeline initialized and ready. Output format: {formatName}");
+                        Logger.Info($"[INPROCESS-ENCODER] Pipeline initialized and ready. Encoder: {selectedEncoderName}, Output: {formatName}");
                         return true;
                     }
                     catch (Exception ex)
                     {
-                        Logger.Error($"[INPROCESS-ENCODER] Initialization exception: {ex.Message}");
+                        Logger.Error($"[INPROCESS-ENCODER] Initialization exception: {ex}");
                         Dispose();
                         return false;
                     }
@@ -330,13 +312,13 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                     fixed (byte* pSrc = frameData)
                     {
                         byte*[] srcData = { pSrc };
-                        int[] srcLinesize = { _videoCodecContext->width * 4 };
+                        int[] srcLinesize = { _srcWidth * 4 };
 
                         ffmpeg.av_frame_make_writable(_encodedVideoFrame);
 
                         ffmpeg.sws_scale(
                             _swsContext,
-                            srcData, srcLinesize, 0, _videoCodecContext->height,
+                            srcData, srcLinesize, 0, _srcHeight,
                             _encodedVideoFrame->data, _encodedVideoFrame->linesize);
 
                         _encodedVideoFrame->pts = _videoFrameIndex++;
@@ -371,61 +353,241 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
 
         public void WriteAudioData(byte[] audioData, int offset, int count)
         {
-            if (!_isInitialized || _isDisposed || !HasAudio || _audioCodecContext == null) return;
+            if (!_isInitialized || _isDisposed || !HasAudio || _audioCodecContext == null || _audioFifo == null || _encodedAudioFrame == null || _swrContext == null) return;
 
             lock (_syncLock)
             {
+                AVFrame* resampled = null;
                 try
                 {
-                    // Audio frame encoding from PCM bytes
-                    int bytesPerSample = sizeof(float) * _audioCodecContext->ch_layout.nb_channels;
+                    int channels = _audioCodecContext->ch_layout.nb_channels;
+                    int bytesPerSample = sizeof(float) * channels;
+                    if (bytesPerSample <= 0) return;
+
                     int samplesCount = count / bytesPerSample;
                     if (samplesCount <= 0) return;
 
                     fixed (byte* pAudio = &audioData[offset])
                     {
-                        AVFrame* audioFrame = ffmpeg.av_frame_alloc();
-                        audioFrame->nb_samples = samplesCount;
-                        audioFrame->format = (int)_audioCodecContext->sample_fmt;
-                        audioFrame->sample_rate = _audioCodecContext->sample_rate;
-                        ffmpeg.av_channel_layout_copy(&audioFrame->ch_layout, &_audioCodecContext->ch_layout);
-                        ffmpeg.av_frame_get_buffer(audioFrame, 0);
+                        long delay = ffmpeg.swr_get_delay(_swrContext, _inAudioSampleRate);
+                        int maxOutSamples = (int)ffmpeg.av_rescale_rnd(
+                            delay + samplesCount,
+                            _audioCodecContext->sample_rate,
+                            _inAudioSampleRate,
+                            AVRounding.AV_ROUND_UP);
+                        maxOutSamples = Math.Max(maxOutSamples, samplesCount);
+
+                        resampled = ffmpeg.av_frame_alloc();
+                        if (resampled == null) return;
+
+                        resampled->nb_samples = maxOutSamples;
+                        resampled->format = (int)_audioCodecContext->sample_fmt;
+                        resampled->sample_rate = _audioCodecContext->sample_rate;
+                        ffmpeg.av_channel_layout_copy(&resampled->ch_layout, &_audioCodecContext->ch_layout);
+                        if (ffmpeg.av_frame_get_buffer(resampled, 0) < 0) return;
 
                         byte* inPtr = pAudio;
                         byte** inData = &inPtr;
-                        byte** outData = (byte**)&audioFrame->data;
-                        ffmpeg.swr_convert(_swrContext, outData, samplesCount, inData, samplesCount);
-
-                        audioFrame->pts = _audioSampleIndex;
-                        _audioSampleIndex += samplesCount;
-
-                        if (ffmpeg.avcodec_send_frame(_audioCodecContext, audioFrame) == 0)
+                        byte** outData = (byte**)&resampled->data;
+                        int converted = ffmpeg.swr_convert(_swrContext, outData, maxOutSamples, inData, samplesCount);
+                        if (converted > 0)
                         {
-                            while (ffmpeg.avcodec_receive_packet(_audioCodecContext, _audioPacket) == 0)
+                            int needed = ffmpeg.av_audio_fifo_size(_audioFifo) + converted;
+                            if (ffmpeg.av_audio_fifo_realloc(_audioFifo, needed) >= 0)
                             {
-                                _audioPacket->stream_index = _audioStream->index;
-                                ffmpeg.av_packet_rescale_ts(_audioPacket, _audioCodecContext->time_base, _audioStream->time_base);
-                                ffmpeg.av_interleaved_write_frame(_formatContext, _audioPacket);
-                                ffmpeg.av_packet_unref(_audioPacket);
+                                ffmpeg.av_audio_fifo_write(_audioFifo, (void**)&resampled->data, converted);
                             }
                         }
 
-                        ffmpeg.av_frame_free(&audioFrame);
+                        while (ffmpeg.av_audio_fifo_size(_audioFifo) >= _audioFrameSize)
+                        {
+                            ffmpeg.av_frame_make_writable(_encodedAudioFrame);
+                            _encodedAudioFrame->nb_samples = _audioFrameSize;
+                            int read = ffmpeg.av_audio_fifo_read(_audioFifo, (void**)&_encodedAudioFrame->data, _audioFrameSize);
+                            if (read < _audioFrameSize) break;
+
+                            _encodedAudioFrame->pts = _audioSampleIndex;
+                            _audioSampleIndex += read;
+
+                            if (ffmpeg.avcodec_send_frame(_audioCodecContext, _encodedAudioFrame) == 0)
+                            {
+                                while (ffmpeg.avcodec_receive_packet(_audioCodecContext, _audioPacket) == 0)
+                                {
+                                    _audioPacket->stream_index = _audioStream->index;
+                                    ffmpeg.av_packet_rescale_ts(_audioPacket, _audioCodecContext->time_base, _audioStream->time_base);
+                                    ffmpeg.av_interleaved_write_frame(_formatContext, _audioPacket);
+                                    ffmpeg.av_packet_unref(_audioPacket);
+                                }
+                            }
+                        }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    if (Interlocked.Increment(ref _audioErrorLogCount) <= 3)
+                    {
+                        Logger.Warn($"[INPROCESS-ENCODER] WriteAudioData error: {ex.Message}");
+                    }
+                }
+                finally
+                {
+                    if (resampled != null)
+                    {
+                        ffmpeg.av_frame_free(&resampled);
+                    }
                 }
             }
         }
 
-        private static string ResolveVideoEncoderName(string configured)
+        private bool TryOpenVideoEncoder(
+            int encWidth,
+            int encHeight,
+            int effectiveFps,
+            long bitrateNum,
+            bool globalHeader,
+            out string selectedEncoderName)
         {
-            if (string.IsNullOrWhiteSpace(configured) || configured.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            var candidates = new List<string>();
+            if (!string.IsNullOrWhiteSpace(_config.VideoEncoder) &&
+                !_config.VideoEncoder.Equals("auto", StringComparison.OrdinalIgnoreCase))
             {
-                return "h264_nvenc";
+                candidates.Add(_config.VideoEncoder.Trim());
             }
-            return configured;
+
+            foreach (string tier in new[] { "h264_nvenc", "h264_qsv", "h264_amf", "libx264", "libopenh264" })
+            {
+                if (!candidates.Exists(c => c.Equals(tier, StringComparison.OrdinalIgnoreCase)))
+                {
+                    candidates.Add(tier);
+                }
+            }
+
+            foreach (string candidateName in candidates)
+            {
+                AVCodec* codec = ffmpeg.avcodec_find_encoder_by_name(candidateName);
+                if (codec != null && TryInitializeVideoCodecContext(codec, candidateName, encWidth, encHeight, effectiveFps, bitrateNum, globalHeader))
+                {
+                    selectedEncoderName = candidateName;
+                    return true;
+                }
+            }
+
+            AVCodec* defaultH264 = ffmpeg.avcodec_find_encoder(AVCodecID.AV_CODEC_ID_H264);
+            if (defaultH264 != null)
+            {
+                string fallbackName = Marshal.PtrToStringUTF8((IntPtr)defaultH264->name) ?? "h264";
+                if (TryInitializeVideoCodecContext(defaultH264, fallbackName, encWidth, encHeight, effectiveFps, bitrateNum, globalHeader))
+                {
+                    selectedEncoderName = fallbackName;
+                    return true;
+                }
+            }
+
+            selectedEncoderName = string.Empty;
+            return false;
+        }
+
+        private bool TryInitializeVideoCodecContext(
+            AVCodec* videoCodec,
+            string encoderName,
+            int encWidth,
+            int encHeight,
+            int effectiveFps,
+            long bitrateNum,
+            bool globalHeader)
+        {
+            AVCodecContext* ctx = ffmpeg.avcodec_alloc_context3(videoCodec);
+            if (ctx == null) return false;
+
+            AVDictionary* videoOptions = null;
+            try
+            {
+                ctx->codec_id = videoCodec->id;
+                ctx->codec_type = AVMediaType.AVMEDIA_TYPE_VIDEO;
+                ctx->width = encWidth;
+                ctx->height = encHeight;
+                ctx->time_base = new AVRational { num = 1, den = effectiveFps };
+                ctx->framerate = new AVRational { num = effectiveFps, den = 1 };
+                ctx->gop_size = effectiveFps; // 1-second keyframe interval (Rule 1)
+                ctx->keyint_min = effectiveFps;
+                ctx->max_b_frames = 0; // Required for low-latency WebRTC WHEP playback
+                ctx->bit_rate = bitrateNum;
+                ctx->thread_count = 0;
+                ctx->thread_type = ffmpeg.FF_THREAD_FRAME | ffmpeg.FF_THREAD_SLICE;
+
+                if (encoderName.Contains("nvenc", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx->pix_fmt = AVPixelFormat.AV_PIX_FMT_YUV420P;
+                    ffmpeg.av_dict_set(&videoOptions, "preset", "p2", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "tune", "ll", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "rc", "vbr", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "forced-idr", "1", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "surfaces", "2", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "delay", "0", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "gpu", "0", 0);
+                }
+                else if (encoderName.Contains("qsv", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx->pix_fmt = AVPixelFormat.AV_PIX_FMT_NV12;
+                    ffmpeg.av_dict_set(&videoOptions, "preset", "veryfast", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "forced_idr", "1", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "low_power", "1", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "async_depth", "1", 0);
+                }
+                else if (encoderName.Contains("amf", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx->pix_fmt = AVPixelFormat.AV_PIX_FMT_YUV420P;
+                    ffmpeg.av_dict_set(&videoOptions, "usage", "ultralowlatency", 0);
+                    ffmpeg.av_dict_set(&videoOptions, "quality", "speed", 0);
+                }
+                else
+                {
+                    ctx->pix_fmt = AVPixelFormat.AV_PIX_FMT_YUV420P;
+                    if (encoderName.Contains("x264", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ffmpeg.av_dict_set(&videoOptions, "preset", "ultrafast", 0);
+                        ffmpeg.av_dict_set(&videoOptions, "tune", "zerolatency", 0);
+                        ffmpeg.av_dict_set(&videoOptions, "profile", "baseline", 0);
+                        ffmpeg.av_dict_set(&videoOptions, "threads", "auto", 0);
+                    }
+                }
+
+                if (globalHeader)
+                {
+                    ctx->flags |= ffmpeg.AV_CODEC_FLAG_GLOBAL_HEADER;
+                }
+
+                int openRet = ffmpeg.avcodec_open2(ctx, videoCodec, &videoOptions);
+                if (openRet < 0)
+                {
+                    Logger.Warn($"[INPROCESS-ENCODER] Encoder '{encoderName}' unavailable ({FormatAvError(openRet)}). Trying next tier...");
+                    ffmpeg.avcodec_free_context(&ctx);
+                    return false;
+                }
+
+                _videoCodecContext = ctx;
+                Logger.Info($"[INPROCESS-ENCODER] Selected video encoder tier: '{encoderName}' ({encWidth}x{encHeight}, pix_fmt={ctx->pix_fmt})");
+                return true;
+            }
+            catch
+            {
+                if (ctx != null)
+                {
+                    ffmpeg.avcodec_free_context(&ctx);
+                }
+                return false;
+            }
+            finally
+            {
+                ffmpeg.av_dict_free(&videoOptions);
+            }
+        }
+
+        private static string FormatAvError(int err)
+        {
+            byte* buf = stackalloc byte[256];
+            ffmpeg.av_strerror(err, buf, 256);
+            return Marshal.PtrToStringUTF8((IntPtr)buf) ?? $"FFmpeg error {err}";
         }
 
         public void Dispose()
@@ -440,19 +602,22 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                 {
                     if (_formatContext != null)
                     {
-                        // Flush video encoder
-                        if (_videoCodecContext != null)
+                        if (_headerWritten)
                         {
-                            ffmpeg.avcodec_send_frame(_videoCodecContext, null);
-                            while (ffmpeg.avcodec_receive_packet(_videoCodecContext, _videoPacket) == 0)
+                            if (_videoCodecContext != null && _videoPacket != null && _videoStream != null)
                             {
-                                _videoPacket->stream_index = _videoStream->index;
-                                ffmpeg.av_interleaved_write_frame(_formatContext, _videoPacket);
-                                ffmpeg.av_packet_unref(_videoPacket);
+                                ffmpeg.avcodec_send_frame(_videoCodecContext, null);
+                                while (ffmpeg.avcodec_receive_packet(_videoCodecContext, _videoPacket) == 0)
+                                {
+                                    _videoPacket->stream_index = _videoStream->index;
+                                    ffmpeg.av_packet_rescale_ts(_videoPacket, _videoCodecContext->time_base, _videoStream->time_base);
+                                    ffmpeg.av_interleaved_write_frame(_formatContext, _videoPacket);
+                                    ffmpeg.av_packet_unref(_videoPacket);
+                                }
                             }
-                        }
 
-                        ffmpeg.av_write_trailer(_formatContext);
+                            ffmpeg.av_write_trailer(_formatContext);
+                        }
 
                         if ((_formatContext->oformat->flags & ffmpeg.AVFMT_NOFILE) == 0 && _formatContext->pb != null)
                         {
@@ -476,9 +641,23 @@ namespace ITB_SCREEN_RECORDER.Core.Media.Engine
                         }
                     }
 
+                    if (_audioFifo != null)
+                    {
+                        ffmpeg.av_audio_fifo_free(_audioFifo);
+                        _audioFifo = null;
+                    }
+
                     if (_encodedVideoFrame != null)
                     {
                         fixed (AVFrame** framePtr = &_encodedVideoFrame)
+                        {
+                            ffmpeg.av_frame_free(framePtr);
+                        }
+                    }
+
+                    if (_encodedAudioFrame != null)
+                    {
+                        fixed (AVFrame** framePtr = &_encodedAudioFrame)
                         {
                             ffmpeg.av_frame_free(framePtr);
                         }

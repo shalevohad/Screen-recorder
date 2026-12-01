@@ -282,9 +282,13 @@ namespace ITBRecorderAgent.Providers.Audio
 
         private void StopCaptureStreamsOnly()
         {
-            _renderCts?.Cancel();
-            _renderCts?.Dispose();
+            var cts = _renderCts;
             _renderCts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch (ObjectDisposedException) { }
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
+            }
 
             foreach (var stream in _loopbackStreams)
             {
@@ -309,9 +313,6 @@ namespace ITBRecorderAgent.Providers.Audio
             {
                 if (_isDisposed) return;
                 _isDisposed = true;
-
-                _renderCts?.Cancel();
-                _renderCts?.Dispose();
 
                 if (_deviceEnumerator != null && _deviceNotifier != null)
                 {

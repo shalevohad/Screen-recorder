@@ -234,6 +234,8 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
 
         private static unsafe Task<(bool Supported, string ErrorMessage)> TestEncoderSupportAsync(string? ffmpegPath, string encoderName)
         {
+            AVCodecContext* ctx = null;
+            AVDictionary* opts = null;
             try
             {
                 if (!FfmpegNativeResolver.EnsureInitialized())
@@ -262,12 +264,61 @@ namespace ITB_SCREEN_RECORDER.Core.Diagnostics
                     return Task.FromResult((false, $"Native FFmpeg encoder '{codecName}' unavailable"));
                 }
 
+                ctx = ffmpeg.avcodec_alloc_context3(codec);
+                if (ctx == null)
+                {
+                    return Task.FromResult((false, $"Failed to allocate codec context for '{codecName}'"));
+                }
+
+                ctx->codec_id = codec->id;
+                ctx->codec_type = AVMediaType.AVMEDIA_TYPE_VIDEO;
+                ctx->width = 256;
+                ctx->height = 256;
+                ctx->time_base = new AVRational { num = 1, den = 30 };
+                ctx->framerate = new AVRational { num = 30, den = 1 };
+                ctx->bit_rate = 1_000_000;
+                ctx->max_b_frames = 0;
+                ctx->pix_fmt = codecName == "h264_qsv"
+                    ? AVPixelFormat.AV_PIX_FMT_NV12
+                    : AVPixelFormat.AV_PIX_FMT_YUV420P;
+
+                if (codecName == "h264_nvenc")
+                {
+                    ffmpeg.av_dict_set(&opts, "preset", "p2", 0);
+                    ffmpeg.av_dict_set(&opts, "tune", "ll", 0);
+                }
+                else if (codecName == "h264_qsv")
+                {
+                    ffmpeg.av_dict_set(&opts, "preset", "veryfast", 0);
+                    ffmpeg.av_dict_set(&opts, "low_power", "1", 0);
+                }
+
+                int openRet = ffmpeg.avcodec_open2(ctx, codec, &opts);
+                if (openRet < 0)
+                {
+                    byte* errBuf = stackalloc byte[256];
+                    ffmpeg.av_strerror(openRet, errBuf, 256);
+                    string errText = System.Runtime.InteropServices.Marshal.PtrToStringUTF8((IntPtr)errBuf) ?? $"error {openRet}";
+                    return Task.FromResult((false, errText));
+                }
+
                 return Task.FromResult((true, string.Empty));
             }
             catch (Exception ex)
             {
                 Logger.Warn($"[PROBE] Native encoder probe for {encoderName} failed ({ex.Message}). Assuming unsupported.");
                 return Task.FromResult((false, ex.Message));
+            }
+            finally
+            {
+                if (opts != null)
+                {
+                    ffmpeg.av_dict_free(&opts);
+                }
+                if (ctx != null)
+                {
+                    ffmpeg.avcodec_free_context(&ctx);
+                }
             }
         }
 

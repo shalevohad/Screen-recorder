@@ -5703,4 +5703,19 @@ To eliminate all remaining external `ffmpeg.exe` / `ffprobe.exe` binary discover
 
 ---
 
+## 84. Native FFmpeg 7.1.3 Runtime Bundling, In-Process RTMPS Encoder Hardening & UDP/WASAPI Resilience Fixes (2026-12-01)
+
+### 84.1 Root Causes Resolved
+1. **`FFMpeg.runtime 7.1.3` Native Shared Libraries (`Core.csproj`, `FfmpegNativeResolver.cs`)**:
+   - Added `FFMpeg.runtime` (`7.1.3`) to `ITB-SCREEN-RECORDER.Core.csproj` so cross-platform `win-x64` (`avcodec-61.dll`, `avformat-61.dll`, `avutil-59.dll`, `swscale-8.dll`, `swresample-5.dll`) and `linux-x64` (`libavcodec.so.61`, etc.) shared libraries are bundled seamlessly without external CLI executables (`NotSupportedException` eliminated).
+   - Updated `FfmpegNativeResolver` to verify the presence of the actual platform sentinel library (`avcodec-61.dll` / `libavcodec.so.61`) before setting `ffmpeg.RootPath`.
+2. **In-Process RTMPS Encoder & Hardware Probe Hardening (`FfmpegInProcessEncoder.cs`, `HardwareProbe.cs`)**:
+   - Implemented full Rule 8 `avcodec_open2` fallback chain (`h264_nvenc` -> `h264_qsv` -> `h264_amf` -> `libx264` -> `libopenh264` -> default H.264) plus real `avcodec_open2` validation inside `HardwareProbe.TestEncoderSupportAsync`.
+   - Enforced `max_b_frames = 0` for WebRTC WHEP compatibility, `tls_verify=0` for self-signed `rtmps://` endpoints, `flvflags=no_duration_filesize` for FLV/RTMP muxing, `AVAudioFifo` 1024-sample buffering for AAC encoding, and `_headerWritten` trailer protection on disposal.
+3. **UDP Discovery & Audio Disposal Resilience (`ServerDiscoveryClient.cs`, `WasapiDualMixer.cs`)**:
+   - Suppressed Windows Winsock `SIO_UDP_CONNRESET` (`WSAECONNRESET` 10054) on unbound loopback UDP discovery probes in `ServerDiscoveryClient`.
+   - Fixed duplicate `_renderCts` disposal (`ObjectDisposedException`) inside `WasapiDualMixer.Dispose()` / `StopCaptureStreamsOnly()`.
+
+---
+
 *End of System Book — ITB-SCREEN-RECORDER Architecture Team*
