@@ -80,4 +80,19 @@ public class VersionPropsAlignmentTests
         Assert.True(doc.RootElement.TryGetProperty("version", out JsonElement versionEl));
         Assert.Equal(expectedVersion, versionEl.GetString());
     }
+
+    [Theory]
+    [InlineData("ITB-SCREEN-RECORDER.Core/appsettings.Windows.json")]
+    [InlineData("ITB-SCREEN-RECORDER.Core/appsettings.Linux.json")]
+    [InlineData("ITB-SCREEN-RECORDER.Server/appsettings.Windows.json")]
+    [InlineData("ITB-SCREEN-RECORDER.Server/appsettings.Linux.json")]
+    public void AllAppSettingsFiles_AreSyntacticallyValidJsonObjects(string xi_relativePath)
+    {
+        string repoRoot = ResolveRepoRoot();
+        string fullPath = Path.Combine(repoRoot, xi_relativePath.Replace('/', Path.DirectorySeparatorChar));
+        Assert.True(File.Exists(fullPath), $"Missing appsettings file: {fullPath}");
+
+        using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(fullPath));
+        Assert.Equal(JsonValueKind.Object, doc.RootElement.ValueKind);
+    }
 }
